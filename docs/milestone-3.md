@@ -72,7 +72,7 @@ compose を停止 → `down` を実行する。途中で失敗しても `down` �
 relay は Elastic IP を持たないので、起動のたびにパブリック DNS 名が変わる。CloudFront のオリジンを Terraform の変数 1 つで追従させる。
 
 - 変数 `power`（`on` / `off`）で 3 台の起動状態を決める（`aws_ec2_instance_state`）
-- オリジンの DNS 名は、起動状態の変更の後に読むデータソースから取る。`power = off` のときは固定の仮の名前にする
+- オリジンの DNS 名は、起動状態の変更の後に読むデータソースから取る。`power = off` のときは固定の名前（自分の S3 バケット。理由は「B の結果」）にする
 - `infra/ops` の `up` は `terraform apply -var power=on` → CloudFront の配備完了を待つ → コードを配る → `/healthz` を確認 → state を commit して push する。
   `down` は `power=off` で apply して、state を commit して push する
 
@@ -82,12 +82,135 @@ relay は Elastic IP を持たないので、起動のたびにパブリック D
 - 操作する人は 1 人なので、ロックは使わない。`up` と `down` は push の前に `git pull --rebase` する
 - Terraform はホストに入れず、版を固定した公式の Docker イメージで動かす（`~/.aws` をマウントし、`AWS_PROFILE=pva`）
 
-### 費用（東京、24 時間 365 日動かした場合の目安）
+### 費用（東京、月額）
 
-t4g.medium 約 $31、t4g.micro 約 $8、t4g.nano 約 $4、パブリック IPv4 2 個 約 $7、EBS 約 $4、CloudFront は無料枠内。合計は月 $55〜60 ほど。
-使うときだけ起動すれば、止めている間は EBS の約 $4/月だけになる。
+単価は AWS Price List API（`aws pricing get-products`、2026-11 の価格）から取った。1 か月は 730 時間とする。
+
+| 項目 | 単価 | 24 時間 365 日 | 停止中 |
+| --- | --- | --- | --- |
+| t4g.medium（voice-infra） | $0.0432/時 | $31.54 | $0 |
+| t4g.micro（relay） | $0.0108/時 | $7.88 | $0 |
+| t4g.nano（NAT） | $0.0054/時 | $3.94 | $0 |
+| パブリック IPv4 2 個（relay と NAT） | $0.005/時 | $7.30 | $0（停止すると解放される） |
+| EBS gp3 34 GB（voice 20、relay 10、NAT 4） | $0.096/GB 月 | $3.26 | $3.26 |
+| CloudFront | 無料枠（月 1 TB、1,000 万リクエスト）の中 | $0 | $0 |
+| S3、SSM パラメーター（標準）、Session Manager | | 1 セント未満 | 1 セント未満 |
+| 合計 | | **約 $53.9** | **約 $3.3** |
+
+- 動かしている 1 時間ごとに約 $0.069 かかる。1 日 2 時間を 30 日なら、停止中の分と合わせて月 $7.4 ほど。
+- 3 台とも T4g の既定の unlimited クレジットで動く。t4g.medium の CPU ベースラインは 1 vCPU あたり 20%。
+  これを超え続けると $0.04/vCPU 時が加わる（Price List）。agent の待機中の CPU は x86 で 1 コアの約 6%（Graviton では未測定）。
+- NAT からインターネットへの転送は $0.114/GB。AWS の無料枠の月 100 GB を超えたときだけかかる。
+  通話 1 時間の音声は Twilio 向けと Colab 向けを合わせて 0.1〜0.2 GB ほどの見積もり（未測定）。
 
 ### 未確認のリスク
 
 - CloudFront は、データの流れない WebSocket をどれだけ保つか。bridge の待機接続は通話がないと無音になる。apply 後に 15 分以上の待機で確かめる
 - Twilio の署名検証は公開 URL（`RELAY_PUBLIC_URL`）で計算する。CloudFront の後ろでも合うかを確かめる
+
+## B の結果（`terraform plan` まで）
+
+apply はしていない。AWS への書き込みもしていない。CloudTrail の `ReadOnly=false` のイベントは、作業中の東京と us-east-1 で 0 件だった。
+
+### ファイル
+
+| ファイル | 中身 |
+| --- | --- |
+| `infra/terraform/` | ルートモジュール。`terraform.tfstate` は最初の apply で作られ、git に入る |
+| `infra/terraform/bootstrap.sh` | user_data。Docker、Compose、buildx を版とチェックサムを固定して入れる |
+| `infra/ops/terraform.sh` | `hashicorp/terraform:1.17.2` をダイジェストで固定して動かす。`~/.aws` をマウントし、`AWS_PROFILE=pva` を渡す |
+| `infra/ops/stack.sh` | `secrets`、`up`、`down`、`plan`、`destroy` |
+| `infra/ops/remote-deploy.sh` | インスタンスの上で SSM Run Command から動く。リリースを展開し、SSM から `.env` を書き、compose を起動する |
+| `infra/relay/compose.yml` | relay を :80 で動かす本番の定義 |
+
+版: Terraform 1.17.2、AWS provider 6.73.0、random 3.9.1、`al2023-ami-2023.12.20261120.0-kernel-6.18-arm64`、
+`fck-nat-al2023-hvm-1.4.0-20261109-arm64-ebs`、`docker-25.0.18-1.amzn2023.0.4`、Compose v5.7.1、buildx v0.38.2。
+`.terraform.lock.hcl` には linux_amd64 と linux_arm64 のハッシュを入れた。Docker のイメージはホストに合わせてどちらかで動く。
+
+### plan
+
+`infra/ops/stack.sh plan on` は 42 個のリソースを作る。内訳は VPC とネットワークが 18、IAM が 8、EC2 が 6（インスタンス 3、起動状態 3）、
+CloudFront が 2、S3 が 4、SSM パラメーターが 3、`random_password` が 1。
+
+オリジンの追従は plan の出力 `origin_domain` で見える。
+
+- `power=on`: `origin_domain = (known after apply)`。`data.aws_instance.relay[0]` は apply の中で読まれる
+- `power=off`: `origin_domain = "pva-artifacts-823447272413.s3.ap-northeast-1.amazonaws.com"`。relay のデータソースは読まない
+
+何もない状態の plan では、インスタンスがまだないので値が決まらないのは当然である。止まっているインスタンスを起動する場合も 1 回の apply で
+新しい名前を拾うことは、同じ Terraform で組んだ小さなモデル（`terraform_data` が起動状態、`local_file` が DNS 名）で確かめた。
+停止中に名前を変えてから `plan -var power=on` すると、データソースは
+`(depends on a resource or a module with changes pending)` として apply まで読まれない。1 回の apply で新しい名前が出力に入り、次の plan は `No changes` になる。
+
+### 設計からの変更
+
+- **パブリック IP はサブネットの `map_public_ip_on_launch` で付ける。** インスタンスの `associate_public_ip_address = true` は使えない。
+  provider 6.73.0 は止まったインスタンスでこの属性を `false` と読む（`ec2_instance.go` の read 処理）。この属性は ForceNew なので、
+  止めた後の plan は relay を作り直そうとする。
+- **止めている間のオリジンは、自分の S3 バケットの名前にした。** 仮の名前ではない。relay が止まると、その古いパブリック IP は
+  他のアカウントのインスタンスに渡ることがある。そこへ `X-Origin-Secret` を送らないためである。非公開のバケットは 403 を返す。
+  存在しない名前（`.invalid` など）を CloudFront が受け付けるかは、書き込みなしでは確かめられない。
+- **オリジンリクエストポリシーに `Authorization` を入れた。** CloudFront は GET の `Authorization` を外してからオリジンに送る
+  （AWS のドキュメント「HTTP request headers and CloudFront behavior」）。bridge の `/bridge` への WebSocket のアップグレードは GET で、
+  Bearer トークンをこのヘッダーで送る。入れないと bridge は relay につながらない。ほかには `X-Twilio-Signature`、`Sec-WebSocket-Key`、
+  `Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions` を渡し、クエリ文字列はすべて渡す。キャッシュポリシーは CachingDisabled のまま。
+- **user_data で buildx v0.38.2 も入れる。** AL2023 の docker RPM に付く buildx は 0.12.2 で、Compose v5.7.1 は
+  `compose build requires buildx 0.17.0 or later` で止まる。AL2023 のコンテナで実際に起きた。
+- **SSM のパスを役割で分けた。** `/phone-voice-agent/shared/`（`BRIDGE_TOKEN`）、`/phone-voice-agent/relay/`、`/phone-voice-agent/voice/` の 3 つ。
+  IAM はパス単位で許すので、インターネットに面した relay は `MODELS_API_KEY` と LiveKit の鍵を読めない。
+  Terraform が書くのは `relay/ORIGIN_SECRET`、`relay/RELAY_PUBLIC_URL`、`voice/RELAY_BRIDGE_URL` の 3 つで、残りは `stack.sh secrets` が書く。
+  `voice/MODELS_BASE_URL` は `NGROK_DOMAIN` から作る。
+- **CloudFront の配備は apply では待たない**（`wait_for_deployment = false`）。`up` が `aws cloudfront wait distribution-deployed` で待つ。`down` は待たずに終わる。
+- オリジンの応答タイムアウトは 60 秒にした（既定は 30 秒）。WebSocket に効くかはドキュメントに書かれていない。
+
+### `up` と `down`
+
+`up` は次の順に進む。途中で落ちても、もう一度実行すれば同じ状態に収まる。
+
+1. 前の実行が commit せずに落ちて state が変わっていたら commit し、`git pull --rebase --autostash` する。
+2. `terraform apply -var power=on` で起動し、CloudFront の配備を待つ。
+3. `HEAD` の `relay`、`voice-infra`、`infra/ops`、`infra/relay`、`infra/terraform/bootstrap.sh` を `git archive` で固め、
+   `s3://<バケット>/releases/<sha>.tar.gz` に上げる（7 日で消える）。state は `ORIGIN_SECRET` を含むので入れない。
+4. 2 台が SSM に Online になるのを待ち、`AWS-RunShellScript` で `remote-deploy.sh <relay|voice> <sha>` を動かす。
+5. `https://<CloudFront>/healthz` が `idle_bridges` 1 以上を返すまで待つ。bridge → NAT → CloudFront → relay の待機接続が張れた証拠になる。
+6. 終了時（失敗しても）state を commit して push する。
+
+`down` は手順 1 の後に `power=off` で apply し、state を commit して push する。`destroy` は `phone-voice-agent` と打たせてから消す。
+`secrets` が書いた SSM パラメーターは `destroy` の後も残る。
+
+`remote-deploy.sh` は役割の `.env.example` を元に、SSM にあるキーだけを置き換えた `.env`（権限 600）を書く。
+`change-me` などの仮の値が残っていたら compose を起動せずに止まる。同じリリースで再実行しても、コンテナは再起動しない。
+
+### 確かめたこと
+
+| 対象 | 方法 | 結果 |
+| --- | --- | --- |
+| `fmt -check`、`validate`、`plan`（on と off） | 実アカウントに対して実行 | すべて成功。42 個 |
+| `bootstrap.sh` | `amazonlinux:2023` arm64（AMI と同じ 2023.12.20261120）で 2 回 | 2 回目は何も変えない。Compose v5.7.1、buildx v0.38.2 |
+| `remote-deploy.sh` | 特権の `amazonlinux:2023`（amd64）で dockerd 25.0.18 を動かし、偽の `aws` で SSM を返す | relay と voice が起動し `/healthz` は `idle_bridges: 2`。再実行で再起動なし。新しいリリースで古いものを削除。`ORIGIN_SECRET` を入れるとヘッダーなしの `/twiml` は 403、ありは 200。秘密が欠けると compose の前で止まる |
+| `stack.sh secrets` | 偽のパラメーターストアと仮の `secrets.env` | 3 つのキーを生成し、既存のキーは変えない。権限は 600。2 回目は書き込み 0 |
+| `stack.sh` の state の扱い | 偽の terraform と bare リポジトリ | 落ちた実行の state を先に commit し、無関係な編集は autostash で残る |
+| arm64 イメージ | `docker buildx build --platform linux/arm64`（qemu） | 3 つともビルドでき、ネイティブのモジュールを aarch64 で import できた（下の表） |
+
+| イメージ | ビルド時間（qemu） | 大きさ | 待機中のメモリ（qemu、`docker stats`） |
+| --- | --- | --- | --- |
+| relay | 13 秒 | 320 MB | 78 MiB |
+| bridge | 11 秒 | 556 MB | 106 MiB |
+| agent | 102 秒 | 2.85 GB | 1.35 GiB（同じ条件の x86 ネイティブでは 1.00 GiB） |
+
+メモリは 4 つ（livekit-server、agent、bridge、relay）を compose で起動し、agent が LiveKit に登録されてから 4 分後に測った。
+agent のメモリの大半はターン検出モデルを読む推論プロセス（約 800 MB）。qemu の値はエミュレーターの分だけ多い。
+livekit-server は 69 MiB。voice の 3 つを合わせて待機中は 1.2〜1.5 GiB で、t4g.medium の 4 GiB に収まる。Graviton の実機では測っていない。
+
+### apply の後でしか確かめられないこと
+
+- **CloudFront 越しの待機 WebSocket の寿命。** CloudFront のクォータの表では、オリジンから 10 分データが来ないと接続を閉じる。
+  bridge（aiohttp の `heartbeat=20`）と relay（uvicorn の既定）はどちらも 20 秒ごとに ping を送るので、閉じないはず。
+  `up` の後 15 分以上待って、`/healthz` の `idle_bridges` が 2 のままかを見る。
+- **Twilio の署名。** relay は `RELAY_PUBLIC_URL`（`https://<CloudFront>`）にパスとクエリを足した URL で計算する。CloudFront はパスとクエリをそのまま渡し、
+  `X-Twilio-Signature` も渡す。実際の着信で `/twiml` と `/twilio` が 403 にならないかを見る。`TWILIO_AUTH_TOKEN` はまだ `secrets.env` にない。
+  ない間、relay は署名を検証しない。
+- `Authorization` が WebSocket のアップグレードでも渡ること。ドキュメントは GET 全般について書いており、WebSocket には触れていない。`/healthz` の `idle_bridges` で分かる。
+- fck-nat の単一 ENI の構成で、プライベートサブネットからインターネットに出られること。SSM エージェントが NAT 越しに登録されること。
+- 止めている間の CloudFront → S3（HTTP）が 403 を返すこと。
+- t4g.medium の上での agent の初回ビルドの時間（qemu では 102 秒）。`--wait-timeout` は 900 秒。

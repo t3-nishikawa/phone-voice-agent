@@ -124,3 +124,46 @@ uv run python e2e.py --models-url "${MODELS_BASE_URL%/v1}" --models-api-key "$MO
 
 `voice-infra/.env` の `MODELS_BASE_URL`、`MODELS_API_KEY`、モデル名を、ノートブックが表示した値にする（`voice-infra/.env.example` に既定値がある）。
 固定ドメインなので、Colab を起動し直しても URL は変わらない。
+
+## AWS で動かす
+
+東京リージョンに relay、NAT、voice-infra（bridge、livekit-server、agent）を立て、CloudFront の後ろで電話を受ける。
+構成と、そう決めた理由は [docs/milestone-3.md](docs/milestone-3.md) の「B. AWS」と「B の結果」。
+
+必要なもの: Docker、AWS CLI v2、python3、push できる upstream のある git のブランチ。AWS は SSO のプロファイル `pva` を使う。
+通話には Colab の gateway も動いている必要がある（「Colab の gateway を使う」）。
+
+1. AWS にサインインする。
+
+	```sh
+	aws sso login --profile pva
+	```
+
+2. 秘密を SSM Parameter Store に入れる。`~/.config/phone-voice-agent/secrets.env` には `MODELS_API_KEY` と `NGROK_DOMAIN` が要る。
+	`BRIDGE_TOKEN` と LiveKit の鍵は、なければ生成して同じファイルに追記する。Twilio の署名を検証するなら、先に `TWILIO_AUTH_TOKEN=<値>` を追記する。
+
+	```sh
+	infra/ops/stack.sh secrets
+	```
+
+3. 何が変わるかを確かめる。
+
+	```sh
+	infra/ops/stack.sh plan on
+	```
+
+4. 起動する。デプロイされるのは `HEAD` なので、変更は先に commit する。最後に公開 URL を表示する。
+
+	```sh
+	infra/ops/stack.sh up
+	```
+
+5. Twilio の電話番号の着信 Webhook を `https://<CloudFront のドメイン>/twiml`（HTTP POST）にする。
+6. 使い終わったら止める。止めている間は EBS の分（月 $3.3 ほど）だけかかる。
+
+	```sh
+	infra/ops/stack.sh down
+	```
+
+`up` と `down` は終わるときに `infra/terraform/terraform.tfstate` を commit して push する。途中で落ちたら、同じコマンドをもう一度実行する。
+Terraform を直接使うときは `infra/ops/terraform.sh`（例: `infra/ops/terraform.sh output`）。すべてを消すのは `infra/ops/stack.sh destroy`。
