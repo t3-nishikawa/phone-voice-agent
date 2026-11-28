@@ -59,6 +59,7 @@ COMPOSE = ["docker", "compose", "-f", "compose.local.yml", "-f", "compose.models
 REMOTE_CODE = "/content/pva_code.tar.gz"
 REMOTE_SECRETS = "/content/pva_secrets.env"
 GPU = "T4"
+ENDPOINT_HEADER = "X-Colab-Endpoint"
 POLL_S = 5
 GRACE_S = 120  # past the deadline, the holder kills its exec and stops the VM itself
 PR_SET_PDEATHSIG = 1
@@ -106,10 +107,16 @@ def load_secrets() -> Secrets:
     return parse_secrets(SECRETS_FILE.read_text())
 
 
-def gateway_answers(url: str) -> bool:
+def gateway_answers(url: str, endpoint: str) -> bool:
+    """Whether the gateway on the VM `endpoint` answers at url. ngrok tags its responses with the endpoint.
+
+    The tag matters: after `colab stop` or an unassign, the old VM keeps running and serving the
+    same domain for a minute or two.
+    """
     try:
         with urllib.request.urlopen(f"{url}/healthz", timeout=10) as response:
-            return json.load(response).get("status") == "ok"
+            ok = json.load(response).get("status") == "ok"
+            return ok and response.headers.get(ENDPOINT_HEADER) == endpoint
     except (OSError, ValueError):
         return False
 
@@ -158,7 +165,7 @@ def probe(secrets: Secrets) -> Snapshot:
     sessions = list_sessions()
     ours = next((s for s in sessions if s.name == SESSION), None)
     holder = read_holder()
-    healthy = ours is not None and gateway_answers(secrets.public_url)
+    healthy = ours is not None and gateway_answers(secrets.public_url, ours.endpoint)
     state = derive_state(ours is not None, healthy, holder.phase if holder else None)
     return Snapshot(state, ours, holder, tuple(s for s in sessions if s.name != SESSION))
 
@@ -203,13 +210,13 @@ def die_with_parent() -> None:
     ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
-def exec_remote(deadline: float) -> subprocess.Popen:
+def exec_remote(deadline: float, endpoint: str) -> subprocess.Popen:
     """The `colab exec` of remote_serve.py. It dies with the holder, even on SIGKILL."""
     return subprocess.Popen(
         [
             COLAB, "exec", "-s", SESSION, "-f", str(OPS / "remote_serve.py"), "--timeout", "0",
             "--env", f"PVA_DEADLINE={deadline}", "--env", f"PVA_CODE={REMOTE_CODE}",
-            "--env", f"PVA_SECRETS={REMOTE_SECRETS}",
+            "--env", f"PVA_SECRETS={REMOTE_SECRETS}", "--env", f"PVA_RESPONSE_HEADER={ENDPOINT_HEADER}:{endpoint}",
         ],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         preexec_fn=die_with_parent,
@@ -247,18 +254,19 @@ def holder(secrets: Secrets, ttl_s: float) -> int:
     try:
         enter(HolderPhase.CREATING)
         timed("create", colab, "new", "-s", SESSION, "--gpu", GPU, timeout=600)
+        endpoint = next(s.endpoint for s in list_sessions() if s.name == SESSION)
         timed("upload", upload, secrets)
         enter(HolderPhase.HOLDING)
-        child = exec_remote(deadline)
+        child = exec_remote(deadline, endpoint)
         watchdog = threading.Timer(deadline + GRACE_S - time.time(), child.kill)
         watchdog.daemon = True
         watchdog.start()
         for line in child.stdout:
             print(line, end="", flush=True)
         log(f"colab exec exited {child.wait()}")
-        if time.time() < deadline and gateway_answers(secrets.public_url):
+        if time.time() < deadline and gateway_answers(secrets.public_url, endpoint):
             log("the exec client is gone but the gateway still answers; watching /healthz until it stops")
-            while time.time() < deadline + GRACE_S and gateway_answers(secrets.public_url):
+            while time.time() < deadline + GRACE_S and gateway_answers(secrets.public_url, endpoint):
                 time.sleep(30)
     finally:
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -402,13 +410,16 @@ def e2e(secrets: Secrets, args: argparse.Namespace) -> int:
         info("cleaning up: compose down, then down. Ctrl-C is ignored until the VM is gone")
         with stopwatch(times, "compose down"):
             subprocess.run([*COMPOSE, "down"], cwd=REPO, env=env)
-        with stopwatch(times, "down"):
-            down(secrets)
-        usage = colab("usage")
-        print(usage.strip())
-        print(f"compute units spent: {before - parse_balance(usage):.2f}")
-        holder_times = [line.strip() for line in LOG.read_text().splitlines() if "[time]" in line]
-        print("\n".join(["wall time per phase:", *holder_times, *(f"[time] {k}: {v:.1f}s" for k, v in times.items())]))
+        try:
+            with stopwatch(times, "down"):
+                down(secrets)
+        finally:
+            usage = colab("usage")
+            print(usage.strip())
+            print(f"compute units spent: {before - parse_balance(usage):.2f}")
+            holder_log = LOG.read_text().splitlines() if LOG.exists() else []
+            phases = [line.strip() for line in holder_log if "[time]" in line]
+            print("\n".join(["wall time per phase:", *phases, *(f"[time] {k}: {v:.1f}s" for k, v in times.items())]))
     return result
 
 
@@ -437,7 +448,10 @@ def main() -> None:
         case "status":
             print(describe(probe(secrets), secrets))
         case "e2e":
-            sys.exit(e2e(secrets, args))
+            try:
+                sys.exit(e2e(secrets, args))
+            except KeyboardInterrupt:
+                sys.exit(130)
         case "check-log":
             sys.exit(check_log(secrets))
         case "holder":

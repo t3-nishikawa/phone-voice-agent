@@ -12,7 +12,8 @@ exec unassigns the VM as soon as it stops serving for any reason, and a detached
 unassigns it 15 seconds after the deadline in case this exec is stuck.
 
 Env, set by the holder with `colab exec --env`: PVA_DEADLINE, PVA_CODE (the uploaded
-`git archive` of colab/gateway), PVA_SECRETS (the uploaded env file).
+`git archive` of colab/gateway), PVA_SECRETS (the uploaded env file), PVA_RESPONSE_HEADER
+(`name:value` that ngrok adds to every response, so the holder can tell this VM from an old one).
 """
 
 import importlib
@@ -30,6 +31,7 @@ from pathlib import Path
 DEADLINE = float(os.environ["PVA_DEADLINE"])
 CODE = Path(os.environ["PVA_CODE"])
 SECRETS = Path(os.environ["PVA_SECRETS"])
+RESPONSE_HEADER = os.environ["PVA_RESPONSE_HEADER"]
 WORK = Path("/content/pva")
 GATEWAY = WORK / "colab" / "gateway"
 CACHE = Path("/content/models")
@@ -121,16 +123,33 @@ def load_models(api_key: str) -> subprocess.Popen:
 
 
 def publish(authtoken: str, domain: str):
-    """Forward PORT through ngrok. In a thread: on the kernel's running event loop, forward() returns a Task."""
+    """Forward PORT through ngrok, tagging each response with this VM's endpoint.
+
+    It waits while the domain is still online: a VM stopped a minute ago keeps serving it for a
+    while. forward() runs in a thread because on the kernel's running event loop it returns a Task.
+    """
     sh(f"{sys.executable} -m pip install -q ngrok==1.8.0")
     importlib.invalidate_caches()
     import ngrok
 
-    with ThreadPoolExecutor(1) as pool:
-        listener = pool.submit(ngrok.forward, PORT, authtoken=authtoken, domain=domain).result()
-    if not answers(listener.url()):
-        raise RuntimeError(f"{listener.url()}/healthz does not answer through ngrok")
-    return listener
+    give_up = time.monotonic() + 300
+    while True:
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                listener = pool.submit(
+                    ngrok.forward, PORT, authtoken=authtoken, domain=domain, response_header_add=RESPONSE_HEADER
+                ).result()
+            break
+        except ValueError as error:
+            if "ERR_NGROK_334" not in str(error) or time.monotonic() > give_up:
+                raise
+            say(f"{domain} is still online from an earlier VM; retrying")
+            time.sleep(10)
+    for _ in range(10):
+        if answers(listener.url()):
+            return listener
+        time.sleep(3)
+    raise RuntimeError(f"{listener.url()}/healthz does not answer through ngrok")
 
 
 def hold(gateway: subprocess.Popen) -> None:
