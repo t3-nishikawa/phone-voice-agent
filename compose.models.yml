@@ -1,0 +1,54 @@
+# 実モデル: compose.local.yml に重ね、mock_models の代わりに実モデルの gateway を agent につなぐ。
+# agent 側の違いは環境変数（MODELS_BASE_URL とモデル名）だけ。手順は README.md。
+#
+# ローカル GPU（--profile gpu で models = gateway + Ollama を起動。初回は約 6GB を取得）:
+#   docker compose -f compose.local.yml -f compose.models.yml --profile gpu up -d --build --wait
+# Colab の gateway（ngrok）:
+#   MODELS_BASE_URL=https://<NGROK_DOMAIN>/v1 MODELS_API_KEY=<鍵> \
+#     docker compose -f compose.local.yml -f compose.models.yml up -d --build
+# MODELS_BASE_URL がシェルに残っていると GPU 構成でも agent はそちらを向く。
+
+x-model-names: &model-names
+  STT_MODEL: dropbox-dash/faster-whisper-large-v3-turbo
+  LLM_MODEL: gemma3:4b
+  TTS_MODEL: koharune-ami
+
+services:
+  mock_models:
+    profiles: [mocks]
+
+  models:
+    profiles: [gpu]
+    build: ./colab/gateway
+    gpus: all
+    environment:
+      <<: *model-names
+      MODELS_API_KEY: dev-models-key
+      TTS_REPO: litagin/sbv2_koharune_ami
+    volumes:
+      - models:/models
+    ports:
+      - "8090:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      start_period: 30m
+      start_interval: 5s
+
+  agent:
+    environment:
+      <<: *model-names
+      MODELS_BASE_URL: ${MODELS_BASE_URL:-http://models:8000/v1}
+      MODELS_API_KEY: ${MODELS_API_KEY:-dev-models-key}
+      TTS_VOICE: Neutral
+    depends_on: !override
+      livekit:
+        condition: service_started
+      models:
+        condition: service_started
+        required: false
+
+volumes:
+  models:
+    name: phone-voice-agent-models
