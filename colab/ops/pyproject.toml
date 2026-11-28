@@ -1,0 +1,20 @@
+[project]
+name = "colab-ops"
+version = "0.1.0"
+description = "Start and stop the Colab T4 gateway from the command line, and run the E2E against it"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "pytest==9.2.0",
+  "pytest-timeout==2.4.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+timeout = 30

@@ -17,6 +17,7 @@ Twilio ─(Media Streams)─ relay ─(WS 待機プール)─ bridge ─(WebRTC)
 | `tools/` | 偽 Twilio クライアント、発話サンプル取得、VAD 確認、E2E |
 | `colab/gateway/` | 実モデルの OpenAI 互換 gateway（faster-whisper、Ollama、Style-Bert-VITS2）と、起動スクリプト `start.py` |
 | `colab/voice_models.ipynb` | Colab の T4 で gateway を動かし、ngrok で公開するノートブック |
+| `colab/ops/` | ノートブックと同じことをコマンドで行う `up` / `down` / `status` と、Colab に向けた E2E |
 | `compose.local.yml` | ローカル E2E 用の全スタック（モック） |
 | `compose.models.yml` | `compose.local.yml` に重ね、agent を実モデルにつなぐ（ローカル GPU か Colab） |
 
@@ -92,7 +93,41 @@ gateway のログは `docker compose -f compose.local.yml -f compose.models.yml 
 
 ## Colab の gateway を使う
 
-Colab の T4 で gateway を動かし、ngrok の固定ドメインで公開する。手順の詳細はノートブックの中にある。
+Colab の T4 で gateway を動かし、ngrok の固定ドメインで公開する。起動から停止までをコマンドで行う方法（`colab/ops`）と、ブラウザーでノートブックを実行する方法がある。
+
+### コマンドで起動・停止する
+
+[google-colab-cli](https://pypi.org/project/google-colab-cli/) を入れてログインし、`colab sessions` が通ることを確かめる。キーリングが使えない環境では `export PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring` を設定する。
+
+秘密は `~/.config/phone-voice-agent/secrets.env`（権限 600、リポジトリの外）に置く。`MODELS_API_KEY` は 32 文字以上にする。
+
+```sh
+MODELS_API_KEY=<agent と共有する鍵>
+NGROK_AUTHTOKEN=<ngrok の Authtoken>
+NGROK_DOMAIN=<ngrok の固定ドメイン>
+```
+
+```sh
+cd colab/ops
+uv run python ops.py up       # T4 を確保して gateway を公開し、MODELS_BASE_URL=... を表示する
+uv run python ops.py status   # absent / creating / provisioning / serving / stopping / stranded
+uv run python ops.py down     # VM を止める
+uv run pytest                 # 状態の判定、secrets の読み込み、holder のロック、/healthz の応答元の判定
+```
+
+- `up` と `down` は何度実行しても同じ状態に落ち着く。serving のときの `up` は URL を表示するだけで、absent のときの `down` は何もしない。
+- 状態は `colab sessions` と公開 URL の `/healthz` で判定する。stranded は、VM はあるが gateway が応答せず、面倒を見るプロセスもない状態。`up` はこれを止めてから作り直す。
+- `up` は holder（バックグラウンドのプロセス）を起動する。holder は `colab new -s voice-models --gpu T4` で VM を作り、`git archive HEAD colab/gateway` と秘密の env ファイルをアップロードし、`colab exec` で `remote_serve.py` を動かし続ける。この exec がノートブックの 2〜6 と同じ準備をして gateway を公開する。Colab はカーネルが動いている間だけ VM を残す。ログは `~/.local/state/phone-voice-agent/colab-ops/holder.log`。
+- VM は `up` から TTL（既定 120 分、`--ttl-minutes` で変える）が過ぎると、自分で `google.colab.runtime.unassign()` を呼んで消える。手元のマシンが落ちても、TTL を超えて残らない。exec が先に終われば、holder が `colab stop` を呼ぶ。
+- コミットしていない変更は送られない（`git archive HEAD`）。
+- `up` から serving までは T4 で 6〜10 分かかる（5 回の起動で、依存の導入 145〜179 秒、モデルの取得と読み込み 225〜429 秒）。
+- モデル（約 6.2GB）は毎回 `/content` にダウンロードする。Google ドライブのマウントはブラウザーでの許可が要るため、コマンドからは使えない。毎回かかる分は、gemma3:4b の取得（32〜95 秒）、Whisper と Style-Bert-VITS2 の取得と読み込み（約 50〜65 秒）、CUDA カーネルのコンパイルを含む LLM の最初のウォームアップ（約 50 秒）。
+- `down` や TTL の後も、止めた VM は 1〜2 分ほど動き続け、ngrok のドメインに応答することがある。ngrok は応答に `X-Colab-Endpoint`（VM の endpoint）を付けるので、状態の判定は今の VM の応答だけを数える。
+- 秘密の値は、コマンドライン、VM に送るコード、出力のどれにも出さない。VM 上の env ファイルは読んだ直後に消す。`uv run python ops.py check-log` は、`colab log` と holder のログに秘密の値がないことを確かめる。
+
+### ブラウザーでノートブックを実行する
+
+手順の詳細はノートブックの中にある。
 
 1. アップロードする `colab` フォルダを作る。`git archive` を使うと、`.venv` などの管理外のファイルが入らない。
 
@@ -107,14 +142,21 @@ Colab の T4 で gateway を動かし、ngrok の固定ドメインで公開す�
 
 ### ローカルの E2E を Colab の gateway に向ける
 
-ローカル GPU の構成が動いていたら、先に止める。`--profile gpu` を付けずに起動すると、agent はシェルの `MODELS_BASE_URL` と `MODELS_API_KEY` を使う。
+`ops.py e2e` は、`up`、compose の起動、`tools/e2e.py --expect-words 大男 --calls 5`、compose の停止、`down` を続けて行う。途中で失敗しても、Ctrl-C で止めても、compose の停止と `down` は必ず走る。最後に `colab usage`、使った compute unit、段階ごとの時間を表示する。
+
+```sh
+cd colab/ops
+uv run python ops.py e2e
+```
+
+手で行うときは次のとおり。ローカル GPU の構成が動いていたら、先に止める。`--profile gpu` を付けずに起動すると、agent はシェルの `MODELS_BASE_URL` と `MODELS_API_KEY` を使う。
 
 ```sh
 export MODELS_BASE_URL=https://<NGROK_DOMAIN>/v1
 read -rs MODELS_API_KEY && export MODELS_API_KEY   # Colab の MODELS_API_KEY を貼り付けて Enter
 docker compose -f compose.local.yml -f compose.models.yml up -d --build
 cd tools
-uv run python e2e.py --models-url "${MODELS_BASE_URL%/v1}" --models-api-key "$MODELS_API_KEY" --expect-words 大男 --calls 5
+uv run python e2e.py --models-url "${MODELS_BASE_URL%/v1}" --expect-words 大男 --calls 5
 ```
 
 終わったら `docker compose -f compose.local.yml -f compose.models.yml down` で止め、`unset MODELS_BASE_URL MODELS_API_KEY` を実行する。
