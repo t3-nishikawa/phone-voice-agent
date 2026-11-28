@@ -1,0 +1,164 @@
+"""Start the model gateway: fetch the weights, start Ollama, load the models, then serve.
+
+The same script runs on Colab (colab/voice_models.ipynb) and in the local GPU container
+(compose.models-gpu.yml). Everything it downloads goes under MODEL_CACHE_DIR, so a second
+start reuses it; an Ollama server that is already up is reused too.
+
+    MODELS_API_KEY=... MODEL_CACHE_DIR=/models uv run python start.py
+
+Env, defaulting to the milestone 2 picks (docs/milestone-2.md):
+    MODELS_API_KEY   required; clients send it as `Authorization: Bearer ...`
+    MODEL_CACHE_DIR  required; Hugging Face downloads go to hf/, Ollama models to ollama/
+    STT_MODEL        faster-whisper model repo     dropbox-dash/faster-whisper-large-v3-turbo
+    LLM_MODEL        Ollama model                  gemma3:4b
+    TTS_REPO         Style-Bert-VITS2 model repo   litagin/sbv2_koharune_ami
+    TTS_MODEL        model directory in TTS_REPO   koharune-ami
+    PORT             8000
+"""
+
+import atexit
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Loads libcublas.so.12 from the nvidia wheels; ctranslate2 (faster-whisper) finds it only then.
+import torch  # noqa: F401
+
+import httpx
+import numpy as np
+import uvicorn
+from huggingface_hub import snapshot_download
+
+from gateway.app import TTS_SAMPLE_RATE, create_app, wav_bytes
+from gateway.engines import StyleBertVits2TTS, WhisperSTT
+
+# The Hugging Face revisions measured in docs/milestone-2.md. Other repos load their latest.
+REVISIONS = {
+    "dropbox-dash/faster-whisper-large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+    "kotoba-tech/kotoba-whisper-v2.0-faster": "f44edd35eaeb2274e85ac7b31fb2c6f59ff1c4bc",
+    "litagin/sbv2_koharune_ami": "7af50fba79c52110046679eb5a0c8895afc5c584",
+    "litagin/style_bert_vits2_jvnv": "205830ca1d49e666ddfbf2a755f0108e9cade4dd",
+    "ku-nlp/deberta-v2-large-japanese-char-wwm": "547b0e8b044fba3f9b84d0ab9f990440bd130c8b",
+}
+SBV2_BERT = "ku-nlp/deberta-v2-large-japanese-char-wwm"
+OLLAMA_URL = "http://127.0.0.1:11434"
+OLLAMA_ENV = {
+    "OLLAMA_HOST": "127.0.0.1:11434",
+    "OLLAMA_KEEP_ALIVE": "-1",
+    "OLLAMA_NUM_PARALLEL": "1",
+    "OLLAMA_CONTEXT_LENGTH": "4096",
+}
+WARMUP_TEXT = "お電話ありがとうございます。"
+STARTED = time.monotonic()
+
+
+def log(message: str) -> None:
+    print(f"[start {time.monotonic() - STARTED:6.1f}s] {message}", flush=True)
+
+
+def download(repo: str, cache: Path, patterns: list[str] | None = None) -> Path:
+    revision = REVISIONS.get(repo)
+    if revision is None:
+        log(f"{repo}: no pinned revision, using the latest")
+    path = snapshot_download(repo, revision=revision, cache_dir=cache / "hf", allow_patterns=patterns)
+    return Path(path)
+
+
+def load_stt(model_id: str, cache: Path) -> WhisperSTT:
+    from faster_whisper import WhisperModel
+
+    path = download(model_id, cache)
+    stt = WhisperSTT(model_id, WhisperModel(str(path), device="cuda", compute_type="float16"))
+    stt.transcribe(wav_bytes(np.zeros(TTS_SAMPLE_RATE, dtype=np.int16)), "ja", None)
+    return stt
+
+
+def load_tts(repo: str, model_id: str, cache: Path) -> StyleBertVits2TTS:
+    from style_bert_vits2.constants import Languages
+    from style_bert_vits2.nlp import bert_models
+    from style_bert_vits2.tts_model import TTSModel
+
+    bert = str(download(SBV2_BERT, cache, ["*.json", "vocab.txt", "model.safetensors"]))
+    # transformers 5 loads this checkpoint as fp16, but the JP-Extra layers that read it are fp32.
+    bert_models.load_model(Languages.JP, bert).float()
+    bert_models.load_tokenizer(Languages.JP, bert)
+    model_dir = download(repo, cache, [f"{model_id}/*"]) / model_id
+    model = TTSModel(
+        model_path=next(model_dir.glob("*.safetensors")),
+        config_path=model_dir / "config.json",
+        style_vec_path=model_dir / "style_vectors.npy",
+        device="cuda",
+    )
+    model.load()
+    tts = StyleBertVits2TTS(model_id, model)
+    tts.synthesize(WARMUP_TEXT, tts.voices[0], 1.0)
+    return tts
+
+
+def ollama_up() -> bool:
+    try:
+        return httpx.get(f"{OLLAMA_URL}/api/version", timeout=1).status_code == 200
+    except httpx.TransportError:
+        return False
+
+
+def start_ollama(cache: Path) -> None:
+    if ollama_up():
+        log("Ollama is already running; reusing it")
+        return
+    env = {**os.environ, **OLLAMA_ENV, "OLLAMA_MODELS": str(cache / "ollama")}
+    server = subprocess.Popen(["ollama", "serve"], env=env)
+    atexit.register(server.terminate)
+    deadline = time.monotonic() + 60
+    while not ollama_up():
+        if server.poll() is not None or time.monotonic() > deadline:
+            sys.exit("ollama serve did not come up")
+        time.sleep(0.5)
+
+
+def pull_and_load_llm(model: str) -> None:
+    shown = 0.0
+    with httpx.stream("POST", f"{OLLAMA_URL}/api/pull", json={"model": model}, timeout=None) as response:
+        for line in response.iter_lines():
+            event = json.loads(line)
+            if "error" in event:
+                sys.exit(f"ollama pull {model}: {event['error']}")
+            if time.monotonic() - shown > 5:
+                done, total = event.get("completed"), event.get("total")
+                progress = f" {done / total:.0%}" if done and total else ""
+                log(f"ollama pull {model}: {event.get('status')}{progress}")
+                shown = time.monotonic()
+    # A request without a prompt only loads the model; keep_alive -1 keeps it in VRAM.
+    httpx.post(f"{OLLAMA_URL}/api/generate", json={"model": model, "keep_alive": -1}, timeout=600).raise_for_status()
+
+
+def main() -> None:
+    api_key = os.environ.get("MODELS_API_KEY", "")
+    cache_dir = os.environ.get("MODEL_CACHE_DIR", "")
+    if not api_key or not cache_dir:
+        sys.exit("set MODELS_API_KEY and MODEL_CACHE_DIR")
+    cache = Path(cache_dir)
+    stt_model = os.environ.get("STT_MODEL", "dropbox-dash/faster-whisper-large-v3-turbo")
+    llm_model = os.environ.get("LLM_MODEL", "gemma3:4b")
+    tts_repo = os.environ.get("TTS_REPO", "litagin/sbv2_koharune_ami")
+    tts_model = os.environ.get("TTS_MODEL", "koharune-ami")
+
+    start_ollama(cache)
+    log(f"LLM {llm_model}")
+    pull_and_load_llm(llm_model)
+    log(f"STT {stt_model}")
+    stt = load_stt(stt_model, cache)
+    log(f"TTS {tts_repo}/{tts_model}")
+    tts = load_tts(tts_repo, tts_model, cache)
+    log(f"models loaded; voices: {', '.join(tts.voices)}")
+
+    ollama = httpx.AsyncClient(base_url=OLLAMA_URL, timeout=httpx.Timeout(120, connect=5))
+    app = create_app(api_key=api_key, stt=stt, tts=tts, llm_model=llm_model, ollama=ollama)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+
+
+if __name__ == "__main__":
+    main()
