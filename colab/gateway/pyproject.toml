@@ -1,0 +1,49 @@
+[project]
+name = "models-gateway"
+version = "0.1.0"
+description = "OpenAI-compatible gateway in front of the real STT / LLM / TTS (Colab T4 or a local GPU)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  # faster-whisper 1.2.1 passes av.open(metadata_errors=...), which av 19 removed
+  "av==18.1.1",
+  "fastapi==0.162.7",
+  "faster-whisper==1.2.1",
+  "httpx==0.29.0",
+  "huggingface-hub==2.5.0",
+  "numpy==2.5.5",
+  # replaces style-bert-vits2's pyopenjtalk-dict (numpy 1 ABI, needs pkg_resources)
+  "pyopenjtalk-plus==0.4.1.post10",
+  "python-multipart==0.0.33",
+  "soxr==1.1.0",
+  "style-bert-vits2==2.5.0",
+  "torch==2.14.1",
+  "transformers==5.24.1",
+  "uvicorn==0.54.0",
+]
+
+[tool.uv]
+package = false
+override-dependencies = ["pyopenjtalk-dict; sys_platform == 'never'"]
+
+# CUDA 12.6 wheels: they still ship sm_75 (T4) and run on 12.x drivers.
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[dependency-groups]
+dev = [
+  "pytest==9.2.0",
+  "pytest-asyncio==1.5.0",
+  "pytest-timeout==2.4.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+timeout = 60

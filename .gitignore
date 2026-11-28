@@ -5,3 +5,5 @@ __pycache__/
 .env
 # 取得した音声サンプル（tools/fetch_speech.py が再取得する）
 tools/.data/
+# モデルの重み・試聴用 wav などローカル専用の生成物
+.local/
