@@ -52,6 +52,13 @@ OLLAMA_ENV = {
     "OLLAMA_CONTEXT_LENGTH": "4096",
 }
 WARMUP_TEXT = "お電話ありがとうございます。"
+WARMUP_SYSTEM = "あなたは電話で応対する日本語の音声アシスタントです。短く丁寧に答えてください。"
+WARMUP_TURNS = [
+    ("もしもし、営業時間を教えてください。", "平日の午前9時から午後5時までです。"),
+    ("土曜日は開いていますか。", "土曜日は午前中のみ営業しております。"),
+    ("予約は必要ですか。それと駐車場はありますか。", "予約は不要です。駐車場は10台分ございます。"),
+    ("最後に、住所と最寄り駅、それから電話での問い合わせ受付時間も教えてください。", "かしこまりました。"),
+]
 STARTED = time.monotonic()
 
 
@@ -109,7 +116,13 @@ def start_ollama(cache: Path) -> None:
     if ollama_up():
         log("Ollama is already running; reusing it")
         return
-    env = {**os.environ, **OLLAMA_ENV, "OLLAMA_MODELS": str(cache / "ollama")}
+    # Keep the CUDA JIT cache with the models so a restart does not compile the kernels again.
+    env = {
+        **os.environ,
+        **OLLAMA_ENV,
+        "OLLAMA_MODELS": str(cache / "ollama"),
+        "CUDA_CACHE_PATH": str(cache / "cuda"),
+    }
     server = subprocess.Popen(["ollama", "serve"], env=env)
     atexit.register(server.terminate)
     deadline = time.monotonic() + 60
@@ -133,6 +146,28 @@ def pull_and_load_llm(model: str) -> None:
                 shown = time.monotonic()
     # A request without a prompt only loads the model; keep_alive -1 keeps it in VRAM.
     httpx.post(f"{OLLAMA_URL}/api/generate", json={"model": model, "keep_alive": -1}, timeout=600).raise_for_status()
+    warm_up_llm(model)
+
+
+def warm_up_llm(model: str) -> None:
+    """Run real chat turns before serving.
+
+    Loading the weights is not enough: the first generations after a start took 12.9 s,
+    2.9 s and 3.4 s on the 3060 until the GPU kernels for each prompt size were ready, so
+    the first call missed its turn. Growing conversations cover the prompt sizes a call reaches.
+    """
+    messages = [{"role": "system", "content": WARMUP_SYSTEM}]
+    for user, assistant in WARMUP_TURNS:
+        messages.append({"role": "user", "content": user})
+        started = time.monotonic()
+        response = httpx.post(
+            f"{OLLAMA_URL}/v1/chat/completions",
+            json={"model": model, "messages": messages, "max_tokens": 32},
+            timeout=600,
+        )
+        response.raise_for_status()
+        log(f"LLM warm-up turn {len(messages) // 2}: {time.monotonic() - started:.2f}s")
+        messages.append({"role": "assistant", "content": assistant})
 
 
 def main() -> None:
