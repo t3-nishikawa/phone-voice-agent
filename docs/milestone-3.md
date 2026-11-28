@@ -51,6 +51,36 @@ absent ──up──▶ creating ──▶ provisioning ──▶ serving ─�
 `colab/ops` の 1 コマンドで、`up` → `compose.local.yml` + `compose.models.yml` を Colab に向けて起動 → `tools/e2e.py --calls 5` →
 compose を停止 → `down` を実行する。途中で失敗しても `down` は必ず実行する。最後に `colab usage` の残高を表示する。
 
+### A の結果（2026-11-29、Colab T4 で実測）
+
+`cd colab/ops && uv run python ops.py e2e` が 5/5 で合格した（`--expect-words 大男`）。
+
+| 項目 | 値 |
+| --- | --- |
+| 発話終了 → 最初の返答フレーム | 中央値 2.961 秒（最小 2.941、最大 3.115）。マイルストーン 2 は 3.224 秒で、差は実行ごとのばらつきの範囲 |
+| gateway の中 | STT 0.673 秒、LLM の最初のトークン 0.055 秒、TTS の最初の音声 0.191 秒 |
+| `up`（起動 → 公開） | 484.5 秒。内訳は作成 3.6、依存の導入 173.4、モデルの読み込み 294.3、ngrok 3.9。5 回の起動で 6〜10 分 |
+| E2E 5 通話 / `down` | 88.6 秒 / 5.2 秒 |
+| 費用 | 1 回の E2E（T4 約 10 分）で 0.17 CU。1 時間あたり約 1 CU（推定） |
+
+確かめたこと:
+
+- 終了後は毎回 `colab sessions` が空で、稼働中のランタイムは 0
+- `serving` のときの 2 回目の `up` は 0.86 秒で URL を返すだけ。何も動いていないときの `down` は何もせず終わる
+- TTL で VM が止まる。ローカルのプロセスを SIGKILL しても、期限の 25 秒後には VM が消えていた
+- Ctrl-C でも compose の停止と `down` が走る
+- 秘密の値は `colab log` にも holder のログにも出ない（`ops.py check-log` が毎回確認する）
+
+設計からの変更:
+
+- **状態 `stranded` を足した**: VM はあるが、gateway も holder も動いていない（holder が落ちた後など）。`up` はこれを止めてから起動し直す
+- **VM は TTL で自分を終える**: Colab の無操作判定を待たず、`google.colab.runtime.unassign()` を呼ぶ。exec が固まったときのために、VM 上の別プロセスも期限の 15 秒後に同じことをする。TTL は `up` から数える
+- **止めた VM が ngrok のドメインを 1〜2 分持ち続ける**: `down` の直後の `up` が、古い VM の gateway を新しいものと取り違えた。ngrok の応答に `X-Colab-Endpoint` を付け、いまのセッションのものだけを健康とみなすようにした
+- **モデルは毎回 `/content` に取り直す**: `colab drivemount` はブラウザーでの同意が要り、ヘッドレスでは失敗する。約 6.2GB で、起動のたびに 1〜3 分かかる
+- **`tools/e2e.py` は `MODELS_API_KEY` を環境変数から読む**: キーをプロセスの一覧に出さないため
+
+未確認: 1 時間を超える exec。VM のアクセストークンは 1 時間で切れるので、接続が切れる可能性がある。切れても gateway が応答している間は、holder は `/healthz` を見て動かし続ける設計だが、実際には試していない。
+
 ## B. AWS
 
 ### 構成
