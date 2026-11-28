@@ -7,3 +7,5 @@ __pycache__/
 tools/.data/
 # モデルの重み・試聴用 wav などローカル専用の生成物
 .local/
+# Claude Code の作業用 worktree など
+.claude/
