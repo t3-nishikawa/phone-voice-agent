@@ -1,7 +1,7 @@
 """OpenAI-compatible mock of the model gateway: STT, streaming chat, and TTS.
 
-Every request is appended to a JSON Lines log so the E2E can check what was called,
-in what order, and with what input.
+Every request is appended to a JSON Lines log, served at GET /requests, so the E2E can
+check what was called, in what order, and with what input.
 """
 
 import hmac
@@ -56,12 +56,20 @@ async def require_api_key(request: Request, call_next):  # type: ignore[no-untyp
     presented = request.headers.get("authorization", "").encode()
     if not hmac.compare_digest(presented, f"Bearer {API_KEY}".encode()):
         return openai_error(401, "Incorrect API key provided.", "invalid_api_key")
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers["x-request-id"] = f"req_{uuid.uuid4().hex}"
+    return response
 
 
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/requests")
+async def requests_log() -> PlainTextResponse:
+    text = LOG_PATH.read_text(encoding="utf-8") if LOG_PATH.exists() else ""
+    return PlainTextResponse(text, media_type="application/x-ndjson")
 
 
 @app.get("/v1/models")
