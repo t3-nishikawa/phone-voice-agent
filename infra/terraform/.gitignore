@@ -1,0 +1,5 @@
+.terraform/
+.terraform.tfstate.lock.info
+# git history is the backup
+terraform.tfstate.backup
+*.tfplan
