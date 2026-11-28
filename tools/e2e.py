@@ -11,6 +11,7 @@ docs/milestone-2.md for the predicates. Exits non-zero if any call fails one.
 import argparse
 import asyncio
 import json
+import os
 import re
 import statistics
 import sys
@@ -291,7 +292,7 @@ def main() -> None:
     parser.add_argument("--livekit-api-secret", default="devsecret-for-local-e2e-only-0000")
     parser.add_argument("--pool-size", type=int, default=2)
     parser.add_argument("--models-url", default="http://localhost:8090", help="the mock or the gateway, without /v1")
-    parser.add_argument("--models-api-key", default="dev-models-key")
+    parser.add_argument("--models-api-key", default=os.environ.get("MODELS_API_KEY", "dev-models-key"))
     parser.add_argument("--speech", type=Path, default=Path(__file__).resolve().parent / ".data" / "speech_8k.wav")
     parser.add_argument("--calls", type=int, default=1, help="calls to place one after another")
     parser.add_argument(

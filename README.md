@@ -156,7 +156,7 @@ export MODELS_BASE_URL=https://<NGROK_DOMAIN>/v1
 read -rs MODELS_API_KEY && export MODELS_API_KEY   # Colab の MODELS_API_KEY を貼り付けて Enter
 docker compose -f compose.local.yml -f compose.models.yml up -d --build
 cd tools
-uv run python e2e.py --models-url "${MODELS_BASE_URL%/v1}" --models-api-key "$MODELS_API_KEY" --expect-words 大男 --calls 5
+uv run python e2e.py --models-url "${MODELS_BASE_URL%/v1}" --expect-words 大男 --calls 5
 ```
 
 終わったら `docker compose -f compose.local.yml -f compose.models.yml down` で止め、`unset MODELS_BASE_URL MODELS_API_KEY` を実行する。

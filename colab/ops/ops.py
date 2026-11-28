@@ -63,12 +63,6 @@ ENDPOINT_HEADER = "X-Colab-Endpoint"
 POLL_S = 5
 GRACE_S = 120  # past the deadline, the holder kills its exec and stops the VM itself
 PR_SET_PDEATHSIG = 1
-# tools/e2e.py takes the API key only as a flag. Hand it over inside the process instead.
-E2E = (
-    "import os, runpy, sys; "
-    "sys.argv = ['e2e.py', *sys.argv[1:], '--models-api-key', os.environ['MODELS_API_KEY']]; "
-    "runpy.run_path('e2e.py', run_name='__main__')"
-)
 
 
 class ColabError(Exception):
@@ -397,7 +391,7 @@ def e2e(secrets: Secrets, args: argparse.Namespace) -> int:
         with stopwatch(times, "e2e"):
             result = subprocess.run(
                 [
-                    "uv", "run", "python", "-c", E2E, "--models-url", secrets.public_url,
+                    "uv", "run", "python", "e2e.py", "--models-url", secrets.public_url,
                     "--calls", str(args.calls), "--expect-words", *args.expect_words,
                 ],
                 cwd=REPO / "tools", env=env,
