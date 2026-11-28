@@ -1,0 +1,60 @@
+# ローカル E2E: relay / livekit-server / bridge / agent / mock_models を 1 つの compose ネットワークで動かす。
+#   docker compose -f compose.local.yml up -d --build
+#   cd tools && uv run python -I fetch_speech.py && uv run python e2e.py
+# 値はすべてローカル専用の開発用。
+name: phone-voice-agent-local
+
+x-livekit-credentials: &livekit-credentials
+  LIVEKIT_API_KEY: devkey
+  LIVEKIT_API_SECRET: devsecret-for-local-e2e-only-0000
+
+x-agent-name: &agent-name
+  AGENT_NAME: phone-agent
+
+services:
+  relay:
+    build: ./relay
+    environment:
+      BRIDGE_TOKEN: dev-bridge-token
+      RELAY_ACQUIRE_TIMEOUT_S: "5"
+    ports:
+      - "8080:8080"
+
+  livekit:
+    # 設定はバインドマウントせずイメージに焼く（Docker のファイル共有に依存しない）
+    build:
+      context: ./voice-infra
+      dockerfile: livekit.local.Dockerfile
+    command: ["--config", "/etc/livekit.yaml"]
+    environment:
+      LIVEKIT_KEYS: "devkey: devsecret-for-local-e2e-only-0000"
+    ports:
+      - "7880:7880"
+
+  bridge:
+    build: ./voice-infra/bridge
+    environment:
+      <<: [*livekit-credentials, *agent-name]
+      LIVEKIT_URL: ws://livekit:7880
+      RELAY_BRIDGE_URL: ws://relay:8080/bridge
+      BRIDGE_TOKEN: dev-bridge-token
+      POOL_SIZE: "2"
+    depends_on: [relay, livekit]
+
+  agent:
+    build: ./voice-infra/agent
+    environment:
+      <<: [*livekit-credentials, *agent-name]
+      LIVEKIT_URL: ws://livekit:7880
+      LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE: "0"
+      MODELS_BASE_URL: http://mock_models:8000/v1
+      MODELS_API_KEY: dev-models-key
+      TURN_DETECTION: multilingual
+    depends_on: [livekit, mock_models]
+
+  mock_models:
+    build: ./tools/mock_models
+    environment:
+      MODELS_API_KEY: dev-models-key
+    ports:
+      - "8090:8000"
