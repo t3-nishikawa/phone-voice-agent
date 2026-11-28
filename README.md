@@ -1,7 +1,7 @@
 # phone-voice-agent
 
 Twilio の電話を LiveKit Agents の音声エージェント（STT → LLM → TTS）につなぐ。
-設計は [docs/milestone-1.md](docs/milestone-1.md)。
+設計は [docs/milestone-1.md](docs/milestone-1.md)（ローカル E2E）と [docs/milestone-2.md](docs/milestone-2.md)（実モデル）。
 
 ```
 Twilio ─(Media Streams)─ relay ─(WS 待機プール)─ bridge ─(WebRTC)─ livekit-server ─ agent ─(OpenAI 互換 API)─ モデル
@@ -15,9 +15,13 @@ Twilio ─(Media Streams)─ relay ─(WS 待機プール)─ bridge ─(WebRTC)
 | `voice-infra/compose.yml` | 本番用（EC2 1 台、ホストネットワーク）。`.env.example` を `.env` にコピーして使う |
 | `tools/mock_models/` | OpenAI 互換のモック STT / LLM / TTS（リクエストを JSON Lines で記録） |
 | `tools/` | 偽 Twilio クライアント、発話サンプル取得、VAD 確認、E2E |
-| `compose.local.yml` | ローカル E2E 用の全スタック |
+| `colab/gateway/` | 実モデルの OpenAI 互換 gateway（faster-whisper、Ollama、Style-Bert-VITS2）と、起動スクリプト `start.py` |
+| `colab/voice_models.ipynb` | Colab の T4 で gateway を動かし、ngrok で公開するノートブック |
+| `compose.local.yml` | ローカル E2E 用の全スタック（モック） |
+| `compose.models.yml` | `compose.local.yml` に重ね、agent を実モデルにつなぐ（ローカル GPU か Colab） |
 
 必要なもの: [uv](https://docs.astral.sh/uv/)、Docker（E2E のみ）。各サービスは個別の uv プロジェクト（Python 3.12）。
+実モデルをローカルで動かすには、VRAM 12GB 以上の NVIDIA GPU と、GPU を使える Docker も要る。
 
 ## 単体テスト
 
@@ -26,7 +30,10 @@ Twilio ─(Media Streams)─ relay ─(WS 待機プール)─ bridge ─(WebRTC)
 (cd voice-infra/bridge && uv run pytest)  # μ-law（audioop と一致）、TwilioEvent、通話の状態遷移、送出ペース
 (cd voice-infra/agent && uv run python -m livekit.agents download-files && uv run pytest)  # 実プラグイン × モック
 (cd tools && uv run pytest)               # 偽 Twilio ⇔ 実 relay ⇔ 実 bridge（LiveKit の代わりにエコー）
+(cd colab/gateway && uv run pytest)       # gateway の HTTP 契約（偽のモデルと偽の Ollama、GPU 不要）
 ```
+
+agent の契約テストのうち `tests/test_gateway_contract.py` は、`MODELS_BASE_URL` を設定したときだけ、動いている gateway に対して走る（手順は次の節）。
 
 ## ローカル E2E
 
@@ -39,4 +46,81 @@ uv run python e2e.py               # 5 つの合否条件と、発話終了 → 
 ```
 
 `--calls 5` で 5 回続けて発信し、遅延の中央値・最小・最大を出す。終わったら
-`docker compose -f compose.local.yml down`。モックへのリクエストは `.local/mock_models/requests.jsonl` に残る。
+`docker compose -f compose.local.yml down`。モックへのリクエストは `http://localhost:8090/requests` で見られる
+（`Authorization: Bearer dev-models-key`）。
+
+## 実モデルをローカルの GPU で動かす
+
+agent はモックのときと同じで、環境変数（`MODELS_BASE_URL` とモデル名）だけが変わる。モデルとその選び方は
+[docs/milestone-2.md](docs/milestone-2.md)。
+
+1. Docker から GPU が見えることを確かめる。
+
+	```sh
+	docker run --rm --gpus all nvidia/cuda:12.6.3-base-ubuntu24.04 nvidia-smi
+	```
+
+2. 実モデルの構成を起動する。`--wait` は gateway がモデルを読み込み終えるまで待つ。初回はイメージのビルドに 10 分以上かかる。モデル（約 6GB）は Docker ボリューム `phone-voice-agent-models` に取得するので、2 回目からは 30 秒ほどで起動する。
+
+	```sh
+	docker compose -f compose.local.yml -f compose.models.yml --profile gpu up -d --build --wait
+	```
+
+3. E2E を走らせる。`--expect-words 大男` で、条件 3 は書き起こしの中身も確かめる（発話サンプルは「紋服の初老の大男は、文士。」）。各通話で、遅延を gateway の中の時間（STT、LLM の最初のトークン、TTS の最初の音声）とその間に分けて表示する。
+
+	```sh
+	cd tools
+	uv run python e2e.py --expect-words 大男 --calls 5
+	```
+
+4. agent の契約テストを gateway に対して走らせる。
+
+	```sh
+	cd voice-infra/agent
+	MODELS_BASE_URL=http://localhost:8090/v1 MODELS_API_KEY=dev-models-key \
+	STT_MODEL=dropbox-dash/faster-whisper-large-v3-turbo LLM_MODEL=gemma3:4b \
+	TTS_MODEL=koharune-ami TTS_VOICE=Neutral uv run pytest tests/test_gateway_contract.py
+	```
+
+5. 止める。
+
+	```sh
+	docker compose -f compose.local.yml -f compose.models.yml --profile gpu down
+	```
+
+gateway のログは `docker compose -f compose.local.yml -f compose.models.yml logs -f models`。
+
+## Colab の gateway を使う
+
+Colab の T4 で gateway を動かし、ngrok の固定ドメインで公開する。手順の詳細はノートブックの中にある。
+
+1. アップロードする `colab` フォルダを作る。`git archive` を使うと、`.venv` などの管理外のファイルが入らない。
+
+	```sh
+	mkdir -p ~/colab-upload && git archive HEAD colab | tar -x -C ~/colab-upload
+	```
+
+2. Google ドライブの「マイドライブ」に `phone-voice-agent` フォルダを作り、その中に `~/colab-upload/colab` をフォルダごとアップロードする。
+3. ドライブで `phone-voice-agent/colab/voice_models.ipynb` を開く（Google Colaboratory で開く）。
+4. ノートブックの「0. 準備」に従って、ランタイムを T4 GPU にし、Colab のシークレット `MODELS_API_KEY`、`NGROK_AUTHTOKEN`、`NGROK_DOMAIN` を登録する。`MODELS_API_KEY` は 32 文字以上にする。
+5. セルを上から順に実行する。最後のセルが、agent に設定する値（`MODELS_BASE_URL=https://<NGROK_DOMAIN>/v1` とモデル名）を表示する。
+
+### ローカルの E2E を Colab の gateway に向ける
+
+ローカル GPU の構成が動いていたら、先に止める。`--profile gpu` を付けずに起動すると、agent はシェルの `MODELS_BASE_URL` と `MODELS_API_KEY` を使う。
+
+```sh
+export MODELS_BASE_URL=https://<NGROK_DOMAIN>/v1
+read -rs MODELS_API_KEY && export MODELS_API_KEY   # Colab の MODELS_API_KEY を貼り付けて Enter
+docker compose -f compose.local.yml -f compose.models.yml up -d --build
+cd tools
+uv run python e2e.py --models-url "${MODELS_BASE_URL%/v1}" --models-api-key "$MODELS_API_KEY" --expect-words 大男 --calls 5
+```
+
+終わったら `docker compose -f compose.local.yml -f compose.models.yml down` で止め、`unset MODELS_BASE_URL MODELS_API_KEY` を実行する。
+変数が残っていると、ローカル GPU の構成でも agent は Colab を向く。
+
+### 本番の agent を Colab の gateway に向ける
+
+`voice-infra/.env` の `MODELS_BASE_URL`、`MODELS_API_KEY`、モデル名を、ノートブックが表示した値にする（`voice-infra/.env.example` に既定値がある）。
+固定ドメインなので、Colab を起動し直しても URL は変わらない。
