@@ -1,9 +1,11 @@
-"""Local E2E for milestone 1: phone calls through the whole stack, judged by five predicates.
+"""E2E: phone calls through the whole stack, judged by five predicates.
 
     docker compose -f compose.local.yml up -d --build
     cd tools && uv run python fetch_speech.py && uv run python e2e.py
 
-See docs/milestone-1.md for the predicates. Exits non-zero if any call fails one.
+Against real models (compose.models-gpu.yml, or a Colab gateway with --models-url), pass
+--expect-words so predicate 3 also checks what STT heard. See docs/milestone-1.md and
+docs/milestone-2.md for the predicates. Exits non-zero if any call fails one.
 """
 
 import argparse
@@ -38,6 +40,7 @@ class CallResult:
     reply_latency_s: float | None = None
     clear_latency_s: float | None = None
     breakdown: dict[str, float] = field(default_factory=dict)
+    reply: str = ""
 
     def check(self, name: str, ok: bool, detail: str) -> bool:
         self.checks.append((name, ok, detail))
@@ -79,9 +82,9 @@ async def room_exists(lk: api.LiveKitAPI, name: str) -> bool:
     return any(r.name == name for r in rooms.rooms)
 
 
-async def mock_requests(http: aiohttp.ClientSession, args: argparse.Namespace) -> list[dict]:
+async def model_requests(http: aiohttp.ClientSession, args: argparse.Namespace) -> list[dict]:
     headers = {"Authorization": f"Bearer {args.models_api_key}"}
-    async with http.get(f"{args.mock_url}/requests", headers=headers) as response:
+    async with http.get(f"{args.models_url}/requests", headers=headers) as response:
         response.raise_for_status()
         return [json.loads(line) for line in (await response.text()).splitlines()]
 
@@ -96,6 +99,39 @@ def model_calls_in_order(records: list[dict]) -> tuple[bool, str, dict | None, d
     quoted = any(stt["text"] in json.dumps(m, ensure_ascii=False) for m in llm["messages"] if m.get("role") == "user")
     detail = f"stt -> llm -> tts; LLM input {'contains' if quoted else 'lacks'} {stt['text']!r}"
     return quoted, detail, stt, llm, tts
+
+
+def heard(stt: dict | None, words: list[str]) -> tuple[bool, str]:
+    if not words:
+        return True, ""
+    text = stt["text"] if stt else ""
+    missing = [w for w in words if w not in text]
+    return not missing, f"; transcript {'lacks ' + ', '.join(missing) if missing else 'has ' + ', '.join(words)}"
+
+
+def stage_split(speech_end: float, first_reply: float, stt: dict, llm: dict, tts: dict) -> dict[str, float]:
+    """Where the time from end of speech to the first reply frame went (wall-clock seconds).
+
+    The gateway logs how long each model took inside its request, so those stages do not depend
+    on the two clocks agreeing; the stages between them are the agent, the network and the phone
+    leg. The mock logs only when each request arrived.
+    """
+    if not all(k in r for r, k in ((stt, "seconds"), (llm, "first_token_s"), (tts, "first_audio_s"))):
+        return {
+            "speech end -> STT request": stt["ts"] - speech_end,
+            "STT request -> LLM request": llm["ts"] - stt["ts"],
+            "LLM request -> TTS request": tts["ts"] - llm["ts"],
+            "TTS request -> first reply frame": first_reply - tts["ts"],
+        }
+    return {
+        "speech end -> STT request (VAD silence)": stt["ts"] - speech_end,
+        "STT (gateway)": stt["seconds"],
+        "STT done -> LLM request (end of turn)": llm["ts"] - stt["ts"] - stt["seconds"],
+        "LLM first token (gateway)": llm["first_token_s"],
+        "LLM first token -> TTS request (first sentence)": tts["ts"] - llm["ts"] - llm["first_token_s"],
+        "TTS first audio (gateway)": tts["first_audio_s"],
+        "TTS audio -> first reply frame": first_reply - tts["ts"] - tts["first_audio_s"],
+    }
 
 
 async def one_call(args: argparse.Namespace, http: aiohttp.ClientSession, lk: api.LiveKitAPI, speech: np.ndarray) -> CallResult:
@@ -124,45 +160,45 @@ async def one_call(args: argparse.Namespace, http: aiohttp.ClientSession, lk: ap
         await call.stop()
         return result
 
+    # Barge in on the greeting: its length is fixed, while a reply's length is up to the LLM.
+    barge_at = loop.time()
+    speaking = bool(call.voiced(after=barge_at - 0.2))
+    barge_end = call.say(speech)
+    cleared = await wait_until(lambda: bool(call.events("clear", after=barge_at)), CLEAR_DEADLINE_S)
+    if cleared:
+        result.clear_latency_s = call.events("clear", after=barge_at)[0].at - barge_at
+    # The agent answers the barge-in; that answer must end on its own without a clear.
+    answer_from = (await barge_end) + 0.1
+    answered = await wait_until(lambda: bool(call.voiced(after=answer_from)), REPLY_DEADLINE_S)
     await wait_until(lambda: loop.time() - call.voiced()[-1].at > 1.0, 30)
-    greeting_clears = len(call.events("clear"))
+    answer_clears = len(call.events("clear", after=answer_from))
+    detail = (
+        f"agent {'was' if speaking else 'was NOT'} speaking at barge-in; "
+        + (f"clear {result.clear_latency_s:.3f}s after barge-in" if cleared else "no clear")
+        + f"; answer to the barge-in {'played' if answered else 'did NOT play'}, clears when it ended on its own: {answer_clears}"
+    )
+    result.check("4 barge-in clear", speaking and cleared and answered and answer_clears == 0, detail)
 
     room = f"call-{call.call_sid}"
     room_was_live = await room_exists(lk, room)
 
-    offset = len(await mock_requests(http, args))
+    offset = len(await model_requests(http, args))
     spoken_end = await call.say(speech)
     replied = await wait_until(lambda: bool(call.voiced(after=spoken_end)), REPLY_DEADLINE_S)
     if replied:
         first_reply = call.voiced(after=spoken_end)[0].at
         result.reply_latency_s = first_reply - spoken_end
     await asyncio.sleep(0.2)
-    ordered, order_detail, stt, llm, tts = model_calls_in_order((await mock_requests(http, args))[offset:])
+    ordered, order_detail, stt, llm, tts = model_calls_in_order((await model_requests(http, args))[offset:])
+    words_ok, words_detail = heard(stt, args.expect_words)
     latency = f"{result.reply_latency_s:.3f}s" if replied else f"none within {REPLY_DEADLINE_S:.0f}s"
-    result.check("3 reply", replied and ordered, f"end of speech -> first reply frame {latency}; {order_detail}")
+    result.check(
+        "3 reply", replied and ordered and words_ok,
+        f"end of speech -> first reply frame {latency}; {order_detail}{words_detail}",
+    )
     if replied and stt and llm and tts:
-        spoken_wall = spoken_end + wall_minus_loop
-        result.breakdown = {
-            "speech end -> STT request": stt["ts"] - spoken_wall,
-            "STT request -> LLM request": llm["ts"] - stt["ts"],
-            "LLM request -> TTS request": tts["ts"] - llm["ts"],
-            "TTS request -> first reply frame": first_reply + wall_minus_loop - tts["ts"],
-        }
-
-    if replied:
-        await wait_until(lambda: len(call.voiced(after=first_reply)) >= 50, 10)
-        barge_at = loop.time()
-        speaking = bool(call.voiced(after=barge_at - 0.2))
-        call.say(speech)
-        cleared = await wait_until(lambda: bool(call.events("clear", after=barge_at)), CLEAR_DEADLINE_S)
-        if cleared:
-            result.clear_latency_s = call.events("clear", after=barge_at)[0].at - barge_at
-        detail = (
-            f"agent {'was' if speaking else 'was NOT'} speaking at barge-in; "
-            + (f"clear {result.clear_latency_s:.3f}s after barge-in" if cleared else "no clear")
-            + f"; clears when the greeting ended on its own: {greeting_clears}"
-        )
-        result.check("4 barge-in clear", speaking and cleared and greeting_clears == 0, detail)
+        result.breakdown = stage_split(spoken_end + wall_minus_loop, first_reply + wall_minus_loop, stt, llm, tts)
+        result.reply = llm.get("reply", "")
 
     await call.stop()
     room_gone = await wait_until_async(lambda: room_exists(lk, room), False, TEARDOWN_DEADLINE_S)
@@ -202,6 +238,19 @@ def summarize(name: str, values: list[float]) -> str:
     )
 
 
+async def models_ready(http: aiohttp.ClientSession, models_url: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            async with http.get(f"{models_url}/healthz") as response:
+                if response.status == 200:
+                    return True
+        except aiohttp.ClientError:
+            pass
+        await asyncio.sleep(1)
+    return False
+
+
 async def main_async(args: argparse.Namespace) -> int:
     speech = read_speech(args.speech)
     async with aiohttp.ClientSession() as http, api.LiveKitAPI(
@@ -210,17 +259,24 @@ async def main_async(args: argparse.Namespace) -> int:
         if not await wait_for_pool(http, args.relay_url, args.pool_size, args.ready_timeout):
             print(f"stack not ready: relay at {args.relay_url} never reported {args.pool_size} idle bridges")
             return 1
+        if not await models_ready(http, args.models_url, args.ready_timeout):
+            print(f"models not ready: {args.models_url}/healthz did not answer 200")
+            return 1
         results = []
         for n in range(1, args.calls + 1):
             result = await one_call(args, http, lk, speech)
             results.append(result)
             print(f"call {n}: {'PASS' if result.passed else 'FAIL'}")
-            for name, ok, detail in result.checks:
+            for name, ok, detail in sorted(result.checks):
                 print(f"  [{'ok' if ok else 'NG'}] {name}: {detail}")
             for stage, seconds in result.breakdown.items():
                 print(f"       {stage}: {seconds:.3f}s")
+            if result.reply:
+                print(f"       reply: {result.reply!r}")
 
     print(summarize("end of speech -> first reply frame", [r.reply_latency_s for r in results if r.reply_latency_s is not None]))
+    for stage in dict.fromkeys(s for r in results for s in r.breakdown):
+        print("  " + summarize(stage, [r.breakdown[stage] for r in results if stage in r.breakdown]))
     print(summarize("barge-in -> clear", [r.clear_latency_s for r in results if r.clear_latency_s is not None]))
     passed = all(r.passed for r in results)
     print("PASS" if passed else "FAIL")
@@ -234,10 +290,14 @@ def main() -> None:
     parser.add_argument("--livekit-api-key", default="devkey")
     parser.add_argument("--livekit-api-secret", default="devsecret-for-local-e2e-only-0000")
     parser.add_argument("--pool-size", type=int, default=2)
-    parser.add_argument("--mock-url", default="http://localhost:8090")
+    parser.add_argument("--models-url", default="http://localhost:8090", help="the mock or the gateway, without /v1")
     parser.add_argument("--models-api-key", default="dev-models-key")
     parser.add_argument("--speech", type=Path, default=Path(__file__).resolve().parent / ".data" / "speech_8k.wav")
     parser.add_argument("--calls", type=int, default=1, help="calls to place one after another")
+    parser.add_argument(
+        "--expect-words", nargs="+", default=[], metavar="WORD",
+        help="words the speech sample's transcript must contain (real STT; the mock's is fixed)",
+    )
     parser.add_argument("--ready-timeout", type=float, default=120)
     sys.exit(asyncio.run(main_async(parser.parse_args())))
 
