@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+# 取得した音声サンプル（tools/fetch_speech.py が再取得する）
+tools/.data/
+# ローカルスタックの実行時ファイル（モックのリクエストログなど）
+.local/
