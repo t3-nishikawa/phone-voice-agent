@@ -1,0 +1,34 @@
+# 本番（EC2 1 台、プライベートサブネット）: livekit-server + bridge + agent をホストネットワークで動かす。
+#   cp .env.example .env   # 値を埋める
+#   docker compose up -d --build
+name: voice-infra
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    network_mode: host
+    command: ["--config", "/etc/livekit.yaml"]
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    restart: unless-stopped
+
+  bridge:
+    build: ./bridge
+    network_mode: host
+    env_file: .env
+    environment:
+      LIVEKIT_URL: ws://127.0.0.1:7880
+    depends_on: [livekit]
+    restart: unless-stopped
+
+  agent:
+    build: ./agent
+    network_mode: host
+    env_file: .env
+    environment:
+      LIVEKIT_URL: ws://127.0.0.1:7880
+      LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE: "0"
+    depends_on: [livekit]
+    restart: unless-stopped
