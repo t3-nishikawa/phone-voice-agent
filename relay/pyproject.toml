@@ -13,7 +13,7 @@ dependencies = [
 dev = [
   "httpx2==2.16.2",
   "pytest==9.2.0",
-  "pytest-timeout==2.5.0",
+  "pytest-timeout==2.4.0",
 ]
 
 [tool.uv]
