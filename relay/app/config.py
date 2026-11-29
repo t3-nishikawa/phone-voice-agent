@@ -10,6 +10,7 @@ class Settings:
     public_url: str | None = None
     twilio_auth_token: str | None = None
     origin_secret: str | None = None
+    browser_key: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Settings":
@@ -22,4 +23,5 @@ class Settings:
             public_url=env.get("RELAY_PUBLIC_URL") or None,
             twilio_auth_token=env.get("TWILIO_AUTH_TOKEN") or None,
             origin_secret=env.get("ORIGIN_SECRET") or None,
+            browser_key=env.get("BROWSER_KEY") or None,
         )

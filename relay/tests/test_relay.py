@@ -166,3 +166,137 @@ def test_origin_secret_is_required_except_for_healthz_when_set():
                 pass
         with client.websocket_connect("/bridge", headers={**BRIDGE_AUTH, "X-Origin-Secret": "s3cret"}):
             wait_for_idle(client, 1)
+
+
+BROWSER_KEY = "browser-key"
+AUTH = json.dumps({"event": "auth", "key": BROWSER_KEY})
+
+
+def browser_client(**overrides) -> TestClient:
+    return client_for(browser_key=BROWSER_KEY, **overrides)
+
+
+def close_code(ws) -> int:
+    with pytest.raises(WebSocketDisconnect) as closed:
+        ws.receive_text()
+    return closed.value.code
+
+
+def test_browser_calls_are_refused_outright_without_a_browser_key():
+    with client_for() as client, client.websocket_connect("/bridge", headers=BRIDGE_AUTH):
+        wait_for_idle(client, 1)
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/browser/ws"):
+                pass
+        assert idle_bridges(client) == 1
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        json.dumps({"event": "auth", "key": "wrong"}),
+        json.dumps({"event": "auth"}),
+        json.dumps({"event": "auth", "key": 1}),
+        CONNECTED,
+        "not json",
+        json.dumps({"event": "auth", "key": BROWSER_KEY + "x" * 2000}),
+    ],
+)
+def test_browser_without_the_key_in_its_first_message_is_closed_before_taking_a_bridge(first):
+    with browser_client() as client, client.websocket_connect("/bridge", headers=BRIDGE_AUTH):
+        wait_for_idle(client, 1)
+        with client.websocket_connect("/browser/ws") as browser:
+            browser.send_text(first)
+            assert close_code(browser) == 1008
+        assert idle_bridges(client) == 1
+
+
+def test_browser_that_never_sends_the_key_is_closed_after_the_auth_timeout(monkeypatch):
+    monkeypatch.setattr("app.main.BROWSER_AUTH_TIMEOUT_S", 0.1)
+    with browser_client() as client, client.websocket_connect("/browser/ws") as browser:
+        assert close_code(browser) == 1008
+
+
+def test_browser_call_reaches_a_bridge_with_a_start_the_relay_wrote():
+    with browser_client() as client, client.websocket_connect("/bridge", headers=BRIDGE_AUTH) as bridge:
+        wait_for_idle(client, 1)
+        with client.websocket_connect("/browser/ws") as browser:
+            browser.send_text(AUTH)
+            assert bridge.receive_text() == CONNECTED
+            start = bridge.receive_text()
+            assert browser.receive_text() == start, "the browser learns its call from the same start"
+            parsed = json.loads(start)["start"]
+            assert parsed["callSid"].startswith("browser-")
+            assert parsed["mediaFormat"] == {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}
+            assert parsed["customParameters"] == {}
+            assert idle_bridges(client) == 0
+
+            browser.send_text(MEDIA)
+            assert bridge.receive_text() == MEDIA
+            clear = json.dumps({"event": "clear", "streamSid": parsed["streamSid"]})
+            bridge.send_text(clear)
+            assert browser.receive_text() == clear
+            stop = json.dumps({"event": "stop"})
+            browser.send_text(stop)
+            assert bridge.receive_text() == stop
+
+
+def test_each_browser_call_gets_its_own_call_sid():
+    sids = []
+    with browser_client() as client:
+        for _ in range(2):
+            with client.websocket_connect("/bridge", headers=BRIDGE_AUTH) as bridge:
+                wait_for_idle(client, 1)
+                with client.websocket_connect("/browser/ws") as browser:
+                    browser.send_text(AUTH)
+                    sids.append(json.loads(browser.receive_text())["start"]["callSid"])
+    assert sids[0] != sids[1]
+
+
+@pytest.mark.parametrize("sent", [START, json.dumps({"event": "media", "media": {"payload": "A" * 2000}})])
+def test_browser_cannot_send_its_own_start_or_oversized_frames(sent):
+    with browser_client() as client, client.websocket_connect("/bridge", headers=BRIDGE_AUTH) as bridge:
+        wait_for_idle(client, 1)
+        with client.websocket_connect("/browser/ws") as browser:
+            browser.send_text(AUTH)
+            browser.receive_text()
+            bridge.receive_text(), bridge.receive_text()
+            browser.send_text(sent)
+            assert close_code(bridge) == 1000, "the call ends and the bridge never sees the message"
+
+
+def test_browser_call_is_closed_with_try_again_later_when_no_bridge_is_idle():
+    with browser_client() as client, client.websocket_connect("/browser/ws") as browser:
+        browser.send_text(AUTH)
+        assert close_code(browser) == 1013
+
+
+def test_bridge_hanging_up_ends_the_browser_call_normally():
+    with browser_client() as client, client.websocket_connect("/browser/ws") as browser:
+        with client.websocket_connect("/bridge", headers=BRIDGE_AUTH) as bridge:
+            browser.send_text(AUTH)
+            bridge.receive_text()
+            browser.receive_text()
+        assert close_code(browser) == 1000
+
+
+def test_the_call_page_is_served_with_its_security_headers():
+    with browser_client() as client:
+        page = client.get("/browser/")
+        redirect = client.get("/browser", follow_redirects=False)
+        worklet = client.get("/browser/phone-worklet.js")
+    assert page.status_code == 200 and "<main id=\"app\"" in page.text
+    assert "require-trusted-types-for 'script'" in page.headers["content-security-policy"]
+    assert page.headers["permissions-policy"] == "camera=(), geolocation=(), microphone=(self)"
+    assert (redirect.status_code, redirect.headers["location"]) == (307, "/browser/")
+    assert worklet.status_code == 200 and worklet.headers["content-type"].startswith("text/javascript")
+
+
+def test_origin_secret_covers_the_browser_page_and_socket():
+    with browser_client(origin_secret="s3cret") as client:
+        assert client.get("/browser/").status_code == 403
+        assert client.get("/browser/", headers={"X-Origin-Secret": "s3cret"}).status_code == 200
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/browser/ws") as browser:
+                browser.send_text(AUTH)
+                browser.receive_text()

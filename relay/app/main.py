@@ -1,11 +1,17 @@
+import asyncio
 import contextlib
 import hmac
 import json
 import logging
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from xml.sax.saxutils import quoteattr
 
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import twilio_signature
@@ -17,6 +23,35 @@ log = logging.getLogger("relay")
 ORIGIN_SECRET_HEADER = "x-origin-secret"
 MAX_MESSAGES_BEFORE_START = 8
 _DISCONNECTED = (WebSocketDisconnect, RuntimeError, OSError)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+BROWSER_AUTH_TIMEOUT_S = 5.0
+# A media event with a 20 ms frame is about 250 characters; anything far larger is not one.
+MAX_BROWSER_MESSAGE_CHARS = 1024
+BROWSER_EVENTS = ("media", "stop")
+CLOSE_UNAUTHORIZED = 1008
+CLOSE_NO_BRIDGE = 1013
+CONNECTED = json.dumps({"event": "connected", "protocol": "Call", "version": "1.0.0"})
+MEDIA_FORMAT = {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}
+PAGE_HEADERS = {
+    "Content-Security-Policy": "; ".join(
+        [
+            "default-src 'self'",
+            "style-src 'self' https://fonts.googleapis.com",
+            "font-src https://fonts.gstatic.com",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+            "require-trusted-types-for 'script'",
+        ]
+    ),
+    "Permissions-Policy": "camera=(), geolocation=(), microphone=(self)",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Cache-Control": "no-cache",
+}
 
 
 class OriginSecretMiddleware:
@@ -60,9 +95,50 @@ def _event_name(text: str) -> str | None:
     return None
 
 
-async def _close_quietly(ws: WebSocket) -> None:
+async def _close_quietly(ws: WebSocket, code: int = 1000) -> None:
     with contextlib.suppress(Exception):
-        await ws.close()
+        await ws.close(code)
+
+
+def _presents_key(text: str, key: str) -> bool:
+    """The browser's first message must be {"event": "auth", "key": <BROWSER_KEY>}."""
+    with contextlib.suppress(ValueError, AttributeError):
+        message = json.loads(text)
+        presented = message.get("key") if message.get("event") == "auth" else None
+        if isinstance(presented, str):
+            return hmac.compare_digest(presented.encode(), key.encode())
+    return False
+
+
+def _browser_start() -> str:
+    """The relay, not the browser, names the call: the bridge turns callSid into the agent's room."""
+    stream_sid = f"MZ{uuid.uuid4().hex}"
+    start = {
+        "accountSid": "",
+        "streamSid": stream_sid,
+        "callSid": f"browser-{uuid.uuid4().hex}",
+        "tracks": ["inbound"],
+        "customParameters": {},
+        "mediaFormat": MEDIA_FORMAT,
+    }
+    return json.dumps({"event": "start", "sequenceNumber": "1", "start": start, "streamSid": stream_sid})
+
+
+async def _browser_events(ws: WebSocket, start: str) -> AsyncIterator[str]:
+    """Tells the browser its call has a bridge, then passes on only its media and stop events."""
+    await ws.send_text(start)
+    async for text in ws.iter_text():
+        if len(text) > MAX_BROWSER_MESSAGE_CHARS or _event_name(text) not in BROWSER_EVENTS:
+            log.warning("browser sent something other than a media or stop event; ending call")
+            return
+        yield text
+
+
+class _Page(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.update(PAGE_HEADERS)
+        return response
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -75,6 +151,30 @@ def create_app(settings: Settings) -> FastAPI:
         return signature is not None and twilio_signature.is_valid(
             settings.twilio_auth_token, url, params, signature
         )
+
+    async def relay_call(caller: WebSocket, opening: list[str], incoming: AsyncIterator[str]) -> None:
+        """Pairs a call with an idle bridge and pipes the caller's messages to it.
+
+        bridge_stream pipes the other way, to whatever socket it is handed through bridge.peer.
+        """
+        bridge = await pool.acquire(settings.acquire_timeout_s)
+        if bridge is None:
+            log.warning("no idle bridge within %.1fs; ending call", settings.acquire_timeout_s)
+            await _close_quietly(caller, CLOSE_NO_BRIDGE)
+            return
+
+        bridge.peer.set_result(caller)
+        log.info("call paired with a bridge (%d idle left)", len(pool))
+        try:
+            for text in opening:
+                await bridge.ws.send_text(text)
+            async for text in incoming:
+                await bridge.ws.send_text(text)
+        except _DISCONNECTED:
+            pass
+        finally:
+            await _close_quietly(bridge.ws)
+            await _close_quietly(caller)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, object]:
@@ -116,25 +216,30 @@ def create_app(settings: Settings) -> FastAPI:
                 return
         except _DISCONNECTED:
             return
+        await relay_call(ws, pending, ws.iter_text())
 
-        bridge = await pool.acquire(settings.acquire_timeout_s)
-        if bridge is None:
-            log.warning("no idle bridge within %.1fs; ending call", settings.acquire_timeout_s)
-            await _close_quietly(ws)
+    @app.websocket("/browser/ws")
+    async def browser_stream(ws: WebSocket) -> None:
+        if settings.browser_key is None:
+            await ws.close(code=CLOSE_UNAUTHORIZED)
             return
-
-        bridge.peer.set_result(ws)
-        log.info("call paired with a bridge (%d idle left)", len(pool))
+        await ws.accept()
         try:
-            for text in pending:
-                await bridge.ws.send_text(text)
-            async for text in ws.iter_text():
-                await bridge.ws.send_text(text)
-        except _DISCONNECTED:
-            pass
-        finally:
-            await _close_quietly(bridge.ws)
-            await _close_quietly(ws)
+            async with asyncio.timeout(BROWSER_AUTH_TIMEOUT_S):
+                first = await ws.receive_text()
+        except (TimeoutError, KeyError, *_DISCONNECTED):
+            first = ""
+        if len(first) > MAX_BROWSER_MESSAGE_CHARS or not _presents_key(first, settings.browser_key):
+            log.warning("browser call refused: its first message did not carry the key")
+            await _close_quietly(ws, CLOSE_UNAUTHORIZED)
+            return
+        start = _browser_start()
+        await relay_call(ws, [CONNECTED, start], _browser_events(ws, start))
+
+    @app.get("/browser")
+    async def browser_page_redirect() -> Response:
+        # Relative, because behind CloudFront the Host header is the origin's, not the public one.
+        return RedirectResponse("/browser/")
 
     @app.websocket("/bridge")
     async def bridge_stream(ws: WebSocket) -> None:
@@ -159,6 +264,7 @@ def create_app(settings: Settings) -> FastAPI:
                 await _close_quietly(bridge.peer.result())
             await _close_quietly(ws)
 
+    app.mount("/browser", _Page(directory=STATIC_DIR, html=True))
     if settings.origin_secret is not None:
         app.add_middleware(OriginSecretMiddleware, secret=settings.origin_secret)
     return app
