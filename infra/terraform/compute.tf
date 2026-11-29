@@ -17,6 +17,8 @@ resource "aws_iam_role" "box" {
   for_each           = local.boxes
   name               = "${local.name}-${each.key}"
   assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+  # The operator may only create pva-* roles under this boundary (infra/iam/pva-boundary.json).
+  permissions_boundary = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/pva-boundary"
 }
 
 resource "aws_iam_role_policy_attachment" "ssm_core" {
@@ -31,6 +33,16 @@ data "aws_iam_policy_document" "box" {
   statement {
     actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.artifacts.arn}/releases/*"]
+  }
+
+  statement {
+    actions   = ["kms:Decrypt"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["ssm.ap-northeast-1.amazonaws.com"]
+    }
   }
 
   statement {

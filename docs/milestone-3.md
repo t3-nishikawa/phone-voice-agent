@@ -244,3 +244,15 @@ livekit-server は 69 MiB。voice の 3 つを合わせて待機中は 1.2〜1.5
 - fck-nat の単一 ENI の構成で、プライベートサブネットからインターネットに出られること。SSM エージェントが NAT 越しに登録されること。
 - 止めている間の CloudFront → S3（HTTP）が 403 を返すこと。
 - t4g.medium の上での agent の初回ビルドの時間（qemu では 102 秒）。`--wait-timeout` は 900 秒。
+
+### 権限境界 `pva-boundary`（管理者が 1 回だけ作る）
+
+SSO のロール `pva-operator` は、権限境界 `pva-boundary` を付けた `pva-*` のロールだけを作れる。
+境界のポリシー自体は operator には作れないので、管理者が [infra/iam/pva-boundary.json](../infra/iam/pva-boundary.json) から作る。
+中身は、サーバーが使う範囲だけ。SSM エージェントの動作、`/phone-voice-agent/*` のパラメーターの読み取りと SSM 経由の復号、リリース用 S3 からの取得。
+
+```sh
+aws iam create-policy --policy-name pva-boundary --policy-document file://infra/iam/pva-boundary.json --profile <管理者のプロファイル>
+```
+
+境界を変えるときは `aws iam create-policy-version --set-as-default` を管理者が実行する（operator には禁止されている）。
