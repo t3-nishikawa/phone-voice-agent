@@ -3,8 +3,9 @@
     docker compose -f compose.local.yml up -d --build
     cd tools && uv run python fetch_speech.py && uv run python e2e.py
 
-Against real models (compose.models-gpu.yml, or a Colab gateway with --models-url), pass
---expect-words so predicate 3 also checks what STT heard. See docs/milestone-1.md and
+Against real models (compose.models.yml --profile gpu, or the Colab VM that colab/ops/ops.py e2e
+starts), pass --expect-words so predicate 3 also checks what STT heard. Against the production
+relay, set TWILIO_AUTH_TOKEN so the calls carry X-Twilio-Signature. See docs/milestone-1.md and
 docs/milestone-2.md for the predicates. Exits non-zero if any call fails one.
 """
 
@@ -139,7 +140,7 @@ async def one_call(args: argparse.Namespace, http: aiohttp.ClientSession, lk: ap
     result = CallResult()
     loop = asyncio.get_running_loop()
     wall_minus_loop = time.time() - loop.time()
-    call = FakeTwilioCall(http, args.relay_url)
+    call = FakeTwilioCall(http, args.relay_url, os.environ.get("TWILIO_AUTH_TOKEN") or None)
 
     twiml = await call.twiml()
     stream_url = stream_url_from_twiml(twiml)

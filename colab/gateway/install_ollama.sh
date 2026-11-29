@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install the pinned Ollama release under PREFIX (default /usr/local). Needs curl and zstd.
-# Used by the gateway Dockerfile and by colab/voice_models.ipynb, so both run the same build.
+# Used by the gateway Dockerfile and by colab/ops/remote_serve.py, so both run the same build.
 set -eu
 VERSION=0.40.17
 SHA256=1df9d6228bac5a22e420b242708c0d10e5b886db97bab99d446a41760f4e79af

@@ -1,22 +1,31 @@
-"""Provision the Colab VM and serve the model gateway until the deadline. Runs on the VM.
+"""Provision the Colab VM and run the voice stack on it until the deadline. Runs on the VM.
 
 The holder (ops.py) sends this file with `colab exec -f`, so it runs in the VM's Jupyter kernel,
-and Colab keeps the VM while it runs. It repeats colab/voice_models.ipynb without a browser:
-unpack colab/gateway, install Ollama and the gateway's dependencies, run start.py, publish it
-with ngrok. The secrets come from the env file the holder uploaded; it is deleted once read, and
-their values are masked in everything printed. The models download to /content each time,
-because mounting Google Drive needs a person at a browser.
+and Colab keeps the VM while it runs. It unpacks the uploaded `git archive`, installs Ollama,
+uv and livekit-server, and starts four processes that talk over 127.0.0.1: the model gateway
+(colab/gateway/start.py), livekit-server, the agent and the bridge. Only the bridge leaves the
+VM: it keeps POOL_SIZE idle WebSockets open to the relay at wss://<CloudFront>/bridge, and
+calls arrive on them. The models download to /content each time, because mounting Google
+Drive needs a person at a browser.
+
+Secrets: BRIDGE_TOKEN, and TWILIO_AUTH_TOKEN in E2E mode, come from the env file the holder
+uploaded; it is deleted once read. The LiveKit key and secret and the gateway's MODELS_API_KEY
+never leave the VM, so each VM makes its own. Every secret value is masked in what this prints,
+and the ones made here are printed only as sha256 fingerprints, which `ops.py check-log` uses
+to search the logs for them.
 
 The VM ends itself at PVA_DEADLINE (epoch seconds), whether or not anyone is connected: this
 exec unassigns the VM as soon as it stops serving for any reason, and a detached process
 unassigns it 15 seconds after the deadline in case this exec is stuck.
 
 Env, set by the holder with `colab exec --env`: PVA_DEADLINE, PVA_CODE (the uploaded
-`git archive` of colab/gateway), PVA_SECRETS (the uploaded env file), PVA_RESPONSE_HEADER
-(`name:value` that ngrok adds to every response, so the holder can tell this VM from an old one).
+`git archive`), PVA_SECRETS (the uploaded env file), PVA_RELAY_URL (https://<CloudFront>), and
+in E2E mode PVA_E2E_CALLS: once serving, run tools/e2e.py with that many calls, print the
+E2E_RESULT line, and end instead of serving until the deadline.
 """
 
-import importlib
+import contextlib
+import hashlib
 import json
 import os
 import signal
@@ -25,17 +34,48 @@ import sys
 import time
 import traceback
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from secrets import token_urlsafe
 
-DEADLINE = float(os.environ["PVA_DEADLINE"])
-CODE = Path(os.environ["PVA_CODE"])
-SECRETS = Path(os.environ["PVA_SECRETS"])
-RESPONSE_HEADER = os.environ["PVA_RESPONSE_HEADER"]
-WORK = Path("/content/pva")
-GATEWAY = WORK / "colab" / "gateway"
+WORK = Path(os.environ.get("PVA_WORK", "/content/pva"))  # another directory to try this off Colab
+GATEWAY = WORK / "colab/gateway"
+AGENT = WORK / "voice-infra/agent"
+BRIDGE = WORK / "voice-infra/bridge"
+TOOLS = WORK / "tools"
+LIVEKIT = WORK / "bin/livekit-server"
+AGENT_HF = WORK / "hf"
 CACHE = Path("/content/models")
-PORT = 8000
+UV = "/usr/local/bin/uv"
+GATEWAY_PORT = 8000
+GATEWAY_URL = f"http://127.0.0.1:{GATEWAY_PORT}"
+LIVEKIT_HTTP_URL = "http://127.0.0.1:7880"
+LIVEKIT_WS_URL = "ws://127.0.0.1:7880"
+AGENT_HEALTH_URL = "http://127.0.0.1:8081/"  # 503 until LiveKit has registered the worker
+POOL_SIZE = 2
+# The version of the livekit/livekit-server image that voice-infra ran; the sha256 is the release's checksums.txt.
+LIVEKIT_VERSION = "1.13.11"
+LIVEKIT_SHA256 = "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb"
+LIVEKIT_TARBALL = (
+    f"https://github.com/livekit/livekit/releases/download/v{LIVEKIT_VERSION}/livekit_{LIVEKIT_VERSION}_linux_amd64.tar.gz"
+)
+# The milestone 2 picks (docs/milestone-2.md). The gateway loads them and the agent asks for them.
+MODELS = {
+    "STT_MODEL": "dropbox-dash/faster-whisper-large-v3-turbo",
+    "LLM_MODEL": "gemma3:4b",
+    "TTS_MODEL": "koharune-ami",
+}
+AGENT_ENV = {
+    "AGENT_NAME": "phone-agent",
+    "TTS_VOICE": "Neutral",
+    "TTS_RESPONSE_FORMAT": "wav",
+    "TURN_DETECTION": "multilingual",
+    "AGENT_IDLE_PROCESSES": "1",
+}
+EXPECT_WORDS = ("大男",)  # in the transcript of tools/fetch_speech.py's sample
+# ops.py reads these two lines from the exec's output.
+E2E_RESULT = "E2E result:"
+FINGERPRINTS = "sha256 of the secrets made on this VM:"
 # The request google.colab.runtime.unassign() makes; the reaper runs outside the kernel.
 REAPER = """
 import os, time, urllib.request
@@ -46,7 +86,7 @@ urllib.request.urlopen(urllib.request.Request(url, method="POST"), timeout=60)
 
 started = time.monotonic()
 masked: list[str] = []
-groups: list[int] = []  # process groups to kill before the VM goes: start.py and its Ollama
+processes: dict[str, subprocess.Popen] = {}  # each leads its own process group, killed before the VM goes
 
 
 def say(message: str) -> None:
@@ -62,138 +102,252 @@ def timed(name, fn, *args):
     return result
 
 
-def sh(command: str) -> None:
+def stream(argv: list[str], **kwargs) -> int:
+    """Run argv, pass its output on line by line, and return its exit code."""
     process = subprocess.Popen(
-        ["bash", "-c", f"set -euo pipefail\n{command}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kwargs
     )
     for line in process.stdout:
         say("  " + line.rstrip())
-    if process.wait():
-        raise RuntimeError(f"exited {process.returncode}: {command}")
+    return process.wait()
+
+
+def sh(command: str) -> None:
+    if code := stream(["bash", "-c", f"set -euo pipefail\n{command}"]):
+        raise RuntimeError(f"exited {code}: {command}")
 
 
 def answers(url: str) -> bool:
     try:
-        with urllib.request.urlopen(f"{url}/healthz", timeout=10) as response:
-            return json.load(response).get("status") == "ok"
-    except (OSError, ValueError):
+        with urllib.request.urlopen(url, timeout=10) as response:
+            return response.status == 200
+    except OSError:
         return False
 
 
-def read_secrets() -> dict[str, str]:
+def idle_bridges(relay_url: str) -> int | None:
+    """The idle bridge count on the relay's /healthz, or None when the relay does not answer it.
+
+    With AWS stopped, CloudFront serves the S3 origin instead, which answers 403.
+    """
     try:
-        secrets = dict(line.split("=", 1) for line in SECRETS.read_text().splitlines() if line)
+        with urllib.request.urlopen(f"{relay_url}/healthz", timeout=10) as response:
+            return int(json.load(response)["idle_bridges"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def fingerprint_line(values: Iterable[str]) -> str:
+    return " ".join([FINGERPRINTS, *(hashlib.sha256(value.encode()).hexdigest() for value in values)])
+
+
+def read_secrets(path: Path) -> dict[str, str]:
+    try:
+        uploaded = dict(line.split("=", 1) for line in path.read_text().splitlines() if line)
     finally:
-        SECRETS.unlink(missing_ok=True)
-    masked.extend(secrets[key] for key in ("MODELS_API_KEY", "NGROK_AUTHTOKEN"))
-    return secrets
+        path.unlink(missing_ok=True)
+    masked.extend(uploaded.values())
+    return uploaded
 
 
-def provision() -> None:
-    sh(f"rm -rf {WORK}; mkdir -p {WORK}; tar -xzf {CODE} -C {WORK}; rm {CODE}")
+def make_keys() -> dict[str, str]:
+    """The keys only this VM's processes use: they are made here and never leave it."""
+    keys = {name: token_urlsafe(32) for name in ("LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "MODELS_API_KEY")}
+    masked.extend(keys.values())
+    say(fingerprint_line(keys.values()))
+    return keys
+
+
+def unpack(code: Path) -> None:
+    sh(f"rm -rf {WORK}; mkdir -p {WORK} {LIVEKIT.parent}; tar -xzf {code} -C {WORK}; rm {code}")
+
+
+def install_livekit() -> None:
+    tarball = WORK / "livekit.tar.gz"
+    sh(
+        f"curl -fsSL -o {tarball} {LIVEKIT_TARBALL}\n"
+        f"echo '{LIVEKIT_SHA256}  {tarball}' | sha256sum -c -\n"
+        f"tar -xzf {tarball} -C {LIVEKIT.parent} livekit-server\n"
+        f"rm {tarball}"
+    )
+
+
+def sync(projects: Iterable[Path]) -> None:
+    """The projects' venvs, then the agent's turn-detector weights, as the Dockerfiles build them.
+
+    uv fetches Python 3.12 when the VM's does not match requires-python.
+    """
+    for project in projects:
+        sh(f"cd {project} && {UV} sync --frozen --no-dev --quiet")
+    sh(f"cd {AGENT} && HF_HOME={AGENT_HF} .venv/bin/python -m livekit.agents download-files")
+
+
+def provision(code: Path, e2e: bool) -> None:
+    unpack(code)
     sh("command -v zstd > /dev/null || (apt-get -qq update && apt-get -qq install -y zstd > /dev/null)")
     sh(f"sh {GATEWAY}/install_ollama.sh /usr/local")
     sh("curl -LsSf https://astral.sh/uv/0.9.21/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh")
-    sh(f"cd {GATEWAY} && /usr/local/bin/uv sync --frozen --no-dev --quiet")
+    install_livekit()
+    sync([GATEWAY, AGENT, BRIDGE, *([TOOLS] if e2e else [])])
 
 
-def load_models(api_key: str) -> subprocess.Popen:
-    """Run start.py, pass on its progress lines, and return once its /healthz answers."""
-    log = WORK / "gateway.log"
-    env = {**os.environ, "MODELS_API_KEY": api_key, "MODEL_CACHE_DIR": str(CACHE), "PORT": str(PORT)}
-    gateway = subprocess.Popen(
-        [str(GATEWAY / ".venv/bin/python"), "start.py"], cwd=GATEWAY, env=env,
-        stdout=log.open("w"), stderr=subprocess.STDOUT, start_new_session=True,
+def log_tail(name: str) -> str:
+    return "\n".join((WORK / f"{name}.log").read_text(errors="replace").splitlines()[-40:])
+
+
+def check_alive() -> None:
+    for name, process in processes.items():
+        if process.poll() is not None:
+            raise RuntimeError(f"{name} exited {process.returncode}:\n{log_tail(name)}")
+
+
+def start(
+    name: str, argv: list[str], cwd: Path, env: dict[str, str], ready: Callable[[], bool], timeout: float, show: str = ""
+) -> None:
+    """Start argv in its own process group with its output in WORK/<name>.log, and return once ready().
+
+    Log lines that start with `show` are passed on while it starts.
+    """
+    began = time.monotonic()
+    log = WORK / f"{name}.log"
+    processes[name] = subprocess.Popen(
+        argv, cwd=cwd, env={**os.environ, "PYTHONUNBUFFERED": "1", **env},
+        stdin=subprocess.DEVNULL, stdout=log.open("w"), stderr=subprocess.STDOUT, start_new_session=True,
     )
-    groups.append(gateway.pid)
     shown = 0
-    while True:
+    while not ready():
         lines = log.read_text(errors="replace").splitlines()
         for line in lines[shown:]:
-            if line.startswith("[start"):
+            if show and line.startswith(show):
                 say("  " + line)
         shown = len(lines)
-        if answers(f"http://127.0.0.1:{PORT}"):
-            break
-        if gateway.poll() is not None:
-            raise RuntimeError(f"start.py exited {gateway.returncode}:\n" + "\n".join(lines[-40:]))
-        time.sleep(3)
+        check_alive()
+        if time.monotonic() - began > timeout:
+            raise RuntimeError(f"{name} was not ready within {timeout:.0f}s:\n{log_tail(name)}")
+        time.sleep(2)
+    say(f"[time] {name} ready: {time.monotonic() - began:.1f}s")
+
+
+def start_gateway(keys: dict[str, str]) -> None:
+    env = {**MODELS, "MODELS_API_KEY": keys["MODELS_API_KEY"], "MODEL_CACHE_DIR": str(CACHE), "PORT": str(GATEWAY_PORT)}
+    start("gateway", [str(GATEWAY / ".venv/bin/python"), "start.py"], GATEWAY, env,
+          lambda: answers(f"{GATEWAY_URL}/healthz"), timeout=1800, show="[start")
     sh(f"du -sh {CACHE}")
-    return gateway
 
 
-def publish(authtoken: str, domain: str):
-    """Forward PORT through ngrok, tagging each response with this VM's endpoint.
+def start_voice(keys: dict[str, str], bridge_token: str, relay_url: str) -> None:
+    """livekit-server, then the agent, then the bridge, which puts this VM in the relay's pool."""
+    livekit = {
+        "LIVEKIT_URL": LIVEKIT_WS_URL,
+        "LIVEKIT_API_KEY": keys["LIVEKIT_API_KEY"],
+        "LIVEKIT_API_SECRET": keys["LIVEKIT_API_SECRET"],
+        "AGENT_NAME": AGENT_ENV["AGENT_NAME"],
+    }
+    start("livekit", [str(LIVEKIT), "--config", str(WORK / "voice-infra/livekit.yaml")], WORK,
+          {"LIVEKIT_KEYS": f"{keys['LIVEKIT_API_KEY']}: {keys['LIVEKIT_API_SECRET']}"},
+          lambda: answers(LIVEKIT_HTTP_URL), timeout=60)
+    agent = {
+        **MODELS, **AGENT_ENV, **livekit,
+        "MODELS_BASE_URL": f"{GATEWAY_URL}/v1",
+        "MODELS_API_KEY": keys["MODELS_API_KEY"],
+        "LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE": "0",
+        "HF_HOME": str(AGENT_HF),
+        "HF_HUB_OFFLINE": "1",
+    }
+    start("agent", [str(AGENT / ".venv/bin/python"), "-m", "livekit.agents", "start", "agent/main.py"], AGENT, agent,
+          lambda: answers(AGENT_HEALTH_URL), timeout=300)
+    bridge = {
+        **livekit,
+        "RELAY_BRIDGE_URL": relay_url.replace("http", "ws", 1) + "/bridge",  # https -> wss
+        "BRIDGE_TOKEN": bridge_token,
+        "POOL_SIZE": str(POOL_SIZE),
+    }
+    start("bridge", [str(BRIDGE / ".venv/bin/python"), "-m", "bridge"], BRIDGE, bridge,
+          lambda: idle_bridges(relay_url) == POOL_SIZE, timeout=120)
 
-    It waits while the domain is still online: a VM stopped a minute ago keeps serving it for a
-    while. forward() runs in a thread because on the kernel's running event loop it returns a Task.
-    """
-    sh(f"{sys.executable} -m pip install -q ngrok==1.8.0")
-    importlib.invalidate_caches()
-    import ngrok
 
-    give_up = time.monotonic() + 300
-    while True:
-        try:
-            with ThreadPoolExecutor(1) as pool:
-                listener = pool.submit(
-                    ngrok.forward, PORT, authtoken=authtoken, domain=domain, response_header_add=RESPONSE_HEADER
-                ).result()
-            break
-        except ValueError as error:
-            if "ERR_NGROK_334" not in str(error) or time.monotonic() > give_up:
-                raise
-            say(f"{domain} is still online from an earlier VM; retrying")
-            time.sleep(10)
-    for _ in range(10):
-        if answers(listener.url()):
-            return listener
-        time.sleep(3)
-    raise RuntimeError(f"{listener.url()}/healthz does not answer through ngrok")
+def resources() -> str:
+    """RAM and GPU memory in use. The T4 VM has about 12.7 GB of RAM and 2 vCPUs for all of it."""
+    ram = subprocess.run(["free", "-m"], capture_output=True, text=True).stdout.splitlines()[1].split()
+    gpu = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True,
+    ).stdout.strip().replace(", ", " of ")
+    return f"RAM used {ram[2]} MiB, available {ram[6]} MiB; GPU memory used {gpu} MiB"
 
 
-def hold(gateway: subprocess.Popen) -> None:
-    while (left := DEADLINE - time.time()) > 0:
-        if gateway.poll() is not None:
-            raise RuntimeError(f"start.py exited {gateway.returncode} while serving")
-        say(f"serving; this VM ends itself in {left / 60:.0f} min")
+def run_e2e(calls: int, keys: dict[str, str], twilio_auth_token: str, relay_url: str, expect_words=EXPECT_WORDS) -> bool:
+    """tools/e2e.py: fake Twilio calls from this VM through CloudFront and the relay, back into this VM's bridges."""
+    sh(f"cd {TOOLS} && .venv/bin/python -I fetch_speech.py")
+    env = {
+        **os.environ,
+        **{key: keys[key] for key in ("LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "MODELS_API_KEY")},
+        "TWILIO_AUTH_TOKEN": twilio_auth_token,
+        "PYTHONUNBUFFERED": "1",
+    }
+    argv = [
+        str(TOOLS / ".venv/bin/python"), "e2e.py", "--relay-url", relay_url, "--livekit-url", LIVEKIT_HTTP_URL,
+        "--models-url", GATEWAY_URL, "--calls", str(calls),
+    ]
+    if expect_words:
+        argv += ["--expect-words", *expect_words]
+    return stream(argv, cwd=TOOLS, env=env) == 0
+
+
+def hold(deadline: float) -> None:
+    while (left := deadline - time.time()) > 0:
+        check_alive()
+        say(f"serving; {resources()}; this VM ends itself in {left / 60:.0f} min")
         time.sleep(min(60, left))
     say("TTL reached")
 
 
-def main() -> None:
+def main(calls: int) -> bool:
+    """Serve until the deadline, or with calls, run the E2E and return whether it passed."""
+    deadline = float(os.environ["PVA_DEADLINE"])
+    relay_url = os.environ["PVA_RELAY_URL"]
     subprocess.Popen(
-        [sys.executable, "-c", REAPER.format(deadline=DEADLINE)], start_new_session=True,
+        [sys.executable, "-c", REAPER.format(deadline=deadline)], start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    say(f"this VM ends itself in {(DEADLINE - time.time()) / 60:.0f} min")
-    secrets = read_secrets()
-    timed("provision", provision)
-    gateway = timed("model load", load_models, secrets["MODELS_API_KEY"])
-    listener = timed("publish", publish, secrets["NGROK_AUTHTOKEN"], secrets["NGROK_DOMAIN"])
-    say(f"serving at {listener.url()}/v1")
-    hold(gateway)
+    say(f"this VM ends itself in {(deadline - time.time()) / 60:.0f} min")
+    uploaded = read_secrets(Path(os.environ["PVA_SECRETS"]))
+    keys = make_keys()
+    timed("provision", provision, Path(os.environ["PVA_CODE"]), calls > 0)
+    timed("model load", start_gateway, keys)
+    timed("voice start", start_voice, keys, uploaded["BRIDGE_TOKEN"], relay_url)
+    say(f"serving calls to {relay_url}/twiml; {resources()}")
+    if not calls:
+        hold(deadline)
+        return True
+    passed = timed("e2e", run_e2e, calls, keys, uploaded["TWILIO_AUTH_TOKEN"], relay_url)
+    check_alive()
+    say(resources())
+    return passed
 
 
 def teardown() -> None:
-    """Free the ngrok domain and stop the gateway: an unassigned VM keeps running for a while."""
-    if "ngrok" in sys.modules:
-        with ThreadPoolExecutor(1) as pool:
-            pool.submit(sys.modules["ngrok"].disconnect).result()
-    for group in groups:
-        os.killpg(group, signal.SIGKILL)
+    """Stop every process, the bridge first: an unassigned VM runs on for a while, and its bridges would take calls."""
+    for process in reversed(processes.values()):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
 
 
-try:
-    main()
-except BaseException:
-    say(traceback.format_exc())
-finally:
-    say("closing ngrok, stopping the gateway, unassigning this VM")
+if __name__ == "__main__":
+    calls = int(os.environ.get("PVA_E2E_CALLS", "0"))
+    passed = False
     try:
-        teardown()
-    except Exception:
+        passed = main(calls)
+    except BaseException:
         say(traceback.format_exc())
-    from google.colab import runtime
+    finally:
+        if calls:
+            say(f"{E2E_RESULT} {'PASS' if passed else 'FAIL'}")
+        say("stopping every process, unassigning this VM")
+        try:
+            teardown()
+        except Exception:
+            say(traceback.format_exc())
+        from google.colab import runtime
 
-    runtime.unassign()
+        runtime.unassign()

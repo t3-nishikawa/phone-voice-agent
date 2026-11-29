@@ -2,10 +2,14 @@
 
 Like Twilio, it sends one 20 ms μ-law frame every 20 ms for the whole call (silence
 unless speech is queued), and it records every message it receives with its arrival time.
+Given the account's auth token, it signs both requests with X-Twilio-Signature, which the
+production relay requires; without one it sends them unsigned, as the local relay accepts.
 """
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import uuid
 import xml.etree.ElementTree as ET
@@ -35,6 +39,12 @@ def is_voiced(payload: bytes) -> bool:
     return bool(np.sqrt(np.mean(samples**2)) > VOICED_RMS)
 
 
+def twilio_signature(auth_token: str, url: str, params: dict[str, str] | None = None) -> str:
+    """X-Twilio-Signature, as relay/app/twilio_signature.py checks it: base64 HMAC-SHA1 of the URL and sorted POST params."""
+    data = url + "".join(name + value for name, value in sorted((params or {}).items()))
+    return base64.b64encode(hmac.new(auth_token.encode(), data.encode(), hashlib.sha1).digest()).decode()
+
+
 def stream_url_from_twiml(twiml: str) -> str:
     stream = ET.fromstring(twiml).find("./Connect/Stream")
     if stream is None or "url" not in stream.attrib:
@@ -43,9 +53,10 @@ def stream_url_from_twiml(twiml: str) -> str:
 
 
 class FakeTwilioCall:
-    def __init__(self, http: aiohttp.ClientSession, relay_url: str) -> None:
+    def __init__(self, http: aiohttp.ClientSession, relay_url: str, auth_token: str | None = None) -> None:
         self.http = http
         self.relay_url = relay_url.rstrip("/")
+        self.auth_token = auth_token
         self.call_sid = "CA" + uuid.uuid4().hex
         self.stream_sid = "MZ" + uuid.uuid4().hex
         self.received: list[Received] = []
@@ -59,12 +70,13 @@ class FakeTwilioCall:
 
     async def twiml(self) -> str:
         form = {"CallSid": self.call_sid, "AccountSid": "AC" + "0" * 32, "From": "+815000000000", "To": "+815011112222"}
-        async with self.http.post(f"{self.relay_url}/twiml", data=form) as response:
+        url = f"{self.relay_url}/twiml"
+        async with self.http.post(url, data=form, headers=self._signed(url, form)) as response:
             response.raise_for_status()
             return await response.text()
 
     async def connect(self, stream_url: str) -> None:
-        self._ws = await self.http.ws_connect(stream_url)
+        self._ws = await self.http.ws_connect(stream_url, headers=self._signed(stream_url))
         await self._send({"event": "connected", "protocol": "Call", "version": "1.0.0"})
         await self._send(
             {
@@ -100,6 +112,9 @@ class FakeTwilioCall:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         if self._ws is not None:
             await self._ws.close()
+
+    def _signed(self, url: str, params: dict[str, str] | None = None) -> dict[str, str]:
+        return {"X-Twilio-Signature": twilio_signature(self.auth_token, url, params)} if self.auth_token else {}
 
     def events(self, name: str, after: float = 0.0) -> list[Received]:
         return [r for r in self.received if r.event == name and r.at >= after]

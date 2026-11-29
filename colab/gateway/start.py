@@ -1,7 +1,7 @@
 """Start the model gateway: fetch the weights, start Ollama, load the models, then serve.
 
-The same script runs on Colab (colab/voice_models.ipynb) and in the local GPU container
-(compose.models-gpu.yml). Everything it downloads goes under MODEL_CACHE_DIR, so a second
+The same script runs on Colab (colab/ops/remote_serve.py) and in the local GPU container
+(compose.models.yml). Everything it downloads goes under MODEL_CACHE_DIR, so a second
 start reuses it; an Ollama server that is already up is reused too.
 
     MODELS_API_KEY=... MODEL_CACHE_DIR=/models uv run python start.py

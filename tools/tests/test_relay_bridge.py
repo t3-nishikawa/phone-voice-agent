@@ -5,6 +5,7 @@ that plays the caller's audio straight back, so audio has to cross the whole pat
 """
 
 import asyncio
+import contextlib
 import os
 import socket
 import subprocess
@@ -18,10 +19,11 @@ from bridge.call import LegEvents
 from bridge.config import Settings
 from bridge.events import Start
 from bridge.pool import run_pool
-from fake_twilio.client import FakeTwilioCall, stream_url_from_twiml
+from fake_twilio.client import FakeTwilioCall, stream_url_from_twiml, twilio_signature
 
 RELAY_DIR = Path(__file__).resolve().parents[2] / "relay"
 TOKEN = "integration-token"
+TWILIO_AUTH_TOKEN = "integration-twilio-auth-token"
 POOL_SIZE = 2
 
 
@@ -42,15 +44,15 @@ async def wait_for_idle(http: aiohttp.ClientSession, relay_url: str, expected: i
             await asyncio.sleep(0.05)
 
 
-@pytest.fixture
-async def relay_url():
+@contextlib.asynccontextmanager
+async def running_relay(**env: str):
     port = free_port()
+    url = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen(
         ["uv", "run", "--frozen", "uvicorn", "app.main:create_app_from_env", "--factory", "--port", str(port)],
         cwd=RELAY_DIR,
-        env={**os.environ, "BRIDGE_TOKEN": TOKEN, "RELAY_ACQUIRE_TIMEOUT_S": "2"},
+        env={**os.environ, "BRIDGE_TOKEN": TOKEN, "RELAY_ACQUIRE_TIMEOUT_S": "2", **env},
     )
-    url = f"http://127.0.0.1:{port}"
     async with aiohttp.ClientSession() as http:
         async with asyncio.timeout(30):
             while True:
@@ -59,9 +61,17 @@ async def relay_url():
                     break
                 except aiohttp.ClientError:
                     await asyncio.sleep(0.1)
-    yield url
-    proc.terminate()
-    proc.wait(timeout=10)
+    try:
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+@pytest.fixture
+async def relay_url():
+    async with running_relay() as url:
+        yield url
 
 
 class EchoLeg:
@@ -126,3 +136,34 @@ async def test_a_call_is_hung_up_when_the_bridge_pool_is_empty(relay_url):
             await call.closed.wait()
         assert call.received == []
         await call.stop()
+
+
+def test_signature_matches_twilio_documented_example():
+    # The vector relay/tests/test_relay.py checks the relay's validator against.
+    # https://www.twilio.com/docs/usage/security#validating-requests
+    params = {
+        "CallSid": "CA1234567890ABCDE",
+        "Caller": "+12349013030",
+        "Digits": "1234",
+        "From": "+12349013030",
+        "To": "+18005551212",
+    }
+    assert twilio_signature("12345", "https://mycompany.com/myapp.php?foo=1&bar=2", params) == "0/KCTR6DLpKmkAf8muzZqo1nDgQ="
+
+
+async def test_a_relay_that_checks_signatures_takes_signed_calls_only():
+    # Without RELAY_PUBLIC_URL the relay checks against the URL it was reached at, as a client signs it.
+    async with running_relay(TWILIO_AUTH_TOKEN=TWILIO_AUTH_TOKEN) as url, aiohttp.ClientSession() as http:
+        signed = FakeTwilioCall(http, url, TWILIO_AUTH_TOKEN)
+        stream_url = stream_url_from_twiml(await signed.twiml())
+        await signed.connect(stream_url)  # accepted; with no bridge in the pool the relay then hangs up
+        async with asyncio.timeout(5):
+            await signed.closed.wait()
+        await signed.stop()
+
+        for call in (FakeTwilioCall(http, url), FakeTwilioCall(http, url, "another-account-token")):
+            with pytest.raises(aiohttp.ClientResponseError) as webhook:
+                await call.twiml()
+            assert webhook.value.status == 403
+            with pytest.raises(aiohttp.WSServerHandshakeError):
+                await call.connect(stream_url)

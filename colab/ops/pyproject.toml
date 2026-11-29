@@ -1,7 +1,7 @@
 [project]
 name = "colab-ops"
 version = "0.1.0"
-description = "Start and stop the Colab T4 gateway from the command line, and run the E2E against it"
+description = "Start and stop the voice stack on a Colab T4 from the command line, and run the E2E on it"
 requires-python = ">=3.12,<3.13"
 dependencies = []
 

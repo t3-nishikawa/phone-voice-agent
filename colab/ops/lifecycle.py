@@ -94,7 +94,7 @@ def parse_balance(output: str) -> float:
 
 
 def derive_state(listed: bool, healthy: bool, holder: HolderPhase | None) -> State:
-    """The state from `colab sessions` (listed), the public /healthz (healthy) and the holder.
+    """The state from `colab sessions` (listed), the relay's idle bridges (healthy) and the holder.
 
     The VM's own signals decide; the holder's phase only names the transition in between.
     """
@@ -114,39 +114,34 @@ def derive_state(listed: bool, healthy: bool, holder: HolderPhase | None) -> Sta
 
 
 class SecretsError(Exception):
-    """The secrets file lacks a key the VM needs, or a value is unusable."""
+    """The secrets file has a line that is not KEY=VALUE, or lacks a key the VM needs."""
 
 
 @dataclass(frozen=True)
 class Secrets:
-    models_api_key: str = field(repr=False)
-    ngrok_authtoken: str = field(repr=False)
-    ngrok_domain: str
+    """What the VM gets from the secrets file. The LiveKit keys and MODELS_API_KEY are made on the VM."""
 
-    @property
-    def public_url(self) -> str:
-        return f"https://{self.ngrok_domain}"
-
-    @property
-    def models_base_url(self) -> str:
-        return f"{self.public_url}/v1"
+    bridge_token: str = field(repr=False)  # the bridge's Bearer token for the relay
+    twilio_auth_token: str | None = field(default=None, repr=False)  # the E2E's fake calls sign with it
 
     @property
     def values(self) -> tuple[str, ...]:
         """The values that must never show up in a log."""
-        return (self.models_api_key, self.ngrok_authtoken)
+        return tuple(value for value in (self.bridge_token, self.twilio_auth_token) if value)
 
-    def remote_env_file(self) -> str:
-        """The env file uploaded to the VM: the three keys it needs and nothing else."""
-        return (
-            f"MODELS_API_KEY={self.models_api_key}\n"
-            f"NGROK_AUTHTOKEN={self.ngrok_authtoken}\n"
-            f"NGROK_DOMAIN={self.ngrok_domain}\n"
-        )
+    def remote_env_file(self, e2e: bool) -> str:
+        """The env file uploaded to the VM: the bridge token, and the Twilio auth token only for the E2E."""
+        lines = [f"BRIDGE_TOKEN={self.bridge_token}"]
+        if e2e:
+            lines.append(f"TWILIO_AUTH_TOKEN={self.twilio_auth_token}")
+        return "".join(line + "\n" for line in lines)
 
 
-def parse_secrets(text: str) -> Secrets:
-    """Read ~/.config/phone-voice-agent/secrets.env (KEY=VALUE lines). Errors name keys, never values."""
+def parse_secrets(text: str, e2e: bool = False) -> Secrets:
+    """Read ~/.config/phone-voice-agent/secrets.env (KEY=VALUE lines). Errors name keys, never values.
+
+    TWILIO_AUTH_TOKEN is required only for the E2E: the relay checks the signature of every call.
+    """
     values = {}
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -156,10 +151,7 @@ def parse_secrets(text: str) -> Secrets:
         if not sep:
             raise SecretsError(f"line {number} is not KEY=VALUE")
         values[key.strip()] = value.strip().strip("'\"")
-    missing = [key for key in ("MODELS_API_KEY", "NGROK_AUTHTOKEN", "NGROK_DOMAIN") if not values.get(key)]
-    if missing:
+    required = ["BRIDGE_TOKEN", *(["TWILIO_AUTH_TOKEN"] if e2e else [])]
+    if missing := [key for key in required if not values.get(key)]:
         raise SecretsError(f"missing {', '.join(missing)}")
-    if len(values["MODELS_API_KEY"]) < 32:
-        raise SecretsError("MODELS_API_KEY must have at least 32 characters: the gateway is public")
-    domain = values["NGROK_DOMAIN"].removeprefix("https://").strip("/")
-    return Secrets(values["MODELS_API_KEY"], values["NGROK_AUTHTOKEN"], domain)
+    return Secrets(values["BRIDGE_TOKEN"], values.get("TWILIO_AUTH_TOKEN") or None)

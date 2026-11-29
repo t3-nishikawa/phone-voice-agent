@@ -16,14 +16,20 @@ from lifecycle import (
 OURS = "[voice-models] gpu-t4-s-2abc | Hardware: T4 | Shape: Standard | Variant: GPU"
 ORPHAN = "[?] gpu-t4-s-9xyz | Hardware: T4 | Shape: Standard | Variant: GPU"
 NONE_LEFT = "[colab] Pruned 1 stale local session(s).\n[colab] No active sessions found on server.\n"
-API_KEY = "k" * 43
-TOKEN = "2abcNgrokToken_0123456789"
+BRIDGE_TOKEN = "b" * 43
+TWILIO_TOKEN = "0123456789abcdef0123456789abcdef"
+# As infra/ops/stack.sh leaves it: keys the VM does not get sit next to the ones it does.
 SECRETS_FILE = f"""# phone-voice-agent
-MODELS_API_KEY={API_KEY}
-NGROK_AUTHTOKEN="{TOKEN}"
-export NGROK_DOMAIN=https://example-name.ngrok-free.dev/
-BRIDGE_TOKEN=stays-on-this-machine
+BRIDGE_TOKEN={BRIDGE_TOKEN}
+export TWILIO_AUTH_TOKEN="{TWILIO_TOKEN}"
+LIVEKIT_API_KEY=stays-on-this-machine
+LIVEKIT_API_SECRET=stays-on-this-machine-too
 """
+
+
+def env_of(env_file: str) -> dict[str, str]:
+    """The env file as remote_serve.py reads it."""
+    return dict(line.split("=", 1) for line in env_file.splitlines() if line)
 
 
 def test_sessions_lists_ours_and_others_and_skips_other_lines():
@@ -63,7 +69,7 @@ def test_balance():
         (True, True, None, State.SERVING),
         # The holder died and left a VM that does not serve.
         (True, False, None, State.STRANDED),
-        # Another gateway on the same ngrok domain is not our VM.
+        # Bridges on the relay while no VM of ours is listed are not ours.
         (False, True, None, State.ABSENT),
     ],
 )
@@ -71,29 +77,28 @@ def test_state(listed, healthy, holder, state):
     assert derive_state(listed, healthy, holder) is state
 
 
-def test_secrets_ship_only_what_the_vm_needs():
-    secrets = parse_secrets(SECRETS_FILE)
-    env_file = secrets.remote_env_file()
-    # remote_serve.py reads the file this way.
-    assert dict(line.split("=", 1) for line in env_file.splitlines() if line) == {
-        "MODELS_API_KEY": API_KEY,
-        "NGROK_AUTHTOKEN": TOKEN,
-        "NGROK_DOMAIN": "example-name.ngrok-free.dev",
-    }
-    assert secrets.models_base_url == "https://example-name.ngrok-free.dev/v1"
+def test_up_ships_only_the_bridge_token():
+    assert env_of(parse_secrets(SECRETS_FILE).remote_env_file(e2e=False)) == {"BRIDGE_TOKEN": BRIDGE_TOKEN}
+
+
+def test_e2e_also_ships_the_twilio_auth_token():
+    env = env_of(parse_secrets(SECRETS_FILE, e2e=True).remote_env_file(e2e=True))
+    assert env == {"BRIDGE_TOKEN": BRIDGE_TOKEN, "TWILIO_AUTH_TOKEN": TWILIO_TOKEN}
 
 
 def test_secrets_never_in_repr():
     shown = repr(parse_secrets(SECRETS_FILE))
-    assert API_KEY not in shown and TOKEN not in shown
+    assert BRIDGE_TOKEN not in shown and TWILIO_TOKEN not in shown
 
 
-def test_missing_key_is_named_without_values():
-    with pytest.raises(SecretsError, match="NGROK_AUTHTOKEN") as error:
-        parse_secrets(f"MODELS_API_KEY={API_KEY}\nNGROK_DOMAIN=example.ngrok-free.dev\n")
-    assert API_KEY not in str(error.value)
+def test_missing_bridge_token_is_named_without_values():
+    with pytest.raises(SecretsError, match="BRIDGE_TOKEN") as error:
+        parse_secrets(f"TWILIO_AUTH_TOKEN={TWILIO_TOKEN}\n")
+    assert TWILIO_TOKEN not in str(error.value)
 
 
-def test_short_api_key_is_rejected():
-    with pytest.raises(SecretsError):
-        parse_secrets(f"MODELS_API_KEY=short\nNGROK_AUTHTOKEN={TOKEN}\nNGROK_DOMAIN=example.ngrok-free.dev\n")
+def test_twilio_auth_token_is_required_only_for_the_e2e():
+    without = f"BRIDGE_TOKEN={BRIDGE_TOKEN}\n"
+    assert parse_secrets(without).values == (BRIDGE_TOKEN,)
+    with pytest.raises(SecretsError, match="TWILIO_AUTH_TOKEN"):
+        parse_secrets(without, e2e=True)
