@@ -245,6 +245,32 @@ livekit-server は 69 MiB。voice の 3 つを合わせて待機中は 1.2〜1.5
 - 止めている間の CloudFront → S3（HTTP）が 403 を返すこと。
 - t4g.medium の上での agent の初回ビルドの時間（qemu では 102 秒）。`--wait-timeout` は 900 秒。
 
+## 本番での結果（2026-11-29）
+
+初回の apply は `iam:CreateRole` の `AccessDenied` で止まった。ロールに権限境界 `pva-boundary` を付けていなかったため（次の節）。
+境界を付け、管理者が境界のポリシーを作った後の `up` は成功した。
+
+E2E は手元の偽 Twilio から `wss://<CloudFront>` に向けて流した。LiveKit の API（通話後にルームが消えたかの確認）には、SSM のポート転送
+（`AWS-StartPortForwardingSession`、ローカル 17880 → voice の 7880）で届かせた。モデルは `colab/ops` で起動した Colab の T4。
+
+```sh
+set -a; . ~/.config/phone-voice-agent/secrets.env; set +a   # LIVEKIT_API_KEY/SECRET と MODELS_API_KEY を環境変数で渡す
+uv run python e2e.py --relay-url https://<CloudFront> --livekit-url http://127.0.0.1:17880 \
+  --models-url https://<NGROK_DOMAIN> --expect-words 大男 --calls 5
+```
+
+| 項目 | 結果 |
+| --- | --- |
+| E2E 5 通話 | 5/5 合格。発話終了 → 最初の返答フレームは中央値 3.121 秒（最小 3.009、最大 3.203）。Colab をローカルの構成から使ったときは 2.961 秒で、差の約 0.16 秒は手元 → CloudFront → AWS の経路の分（推定） |
+| bridge → NAT → インターネット → CloudFront → relay | 通る。`/healthz` の `idle_bridges` が 2。`Authorization` は WebSocket のアップグレードでも渡る |
+| relay への直接アクセス | 応答なし（セキュリティグループで遮断） |
+| 待機 WebSocket の寿命 | 最後の通話から 16.5 分、bridge のログは 0 行（切断も再接続もなし）、`idle_bridges` は 2 のまま |
+| SSM | 両方のサーバーが NAT 越しに登録された |
+| 配備（SSM のコマンド） | voice 75 秒（agent の arm64 イメージのビルドを含む）、relay 18 秒 |
+| 止めている間 | CloudFront の反映が終わった後、`/healthz` は 403（S3）。反映中は古いオリジンに向いたエッジでタイムアウトになる |
+
+未確認: Twilio の実際の着信と署名の検証。`TWILIO_AUTH_TOKEN` がまだない。
+
 ### 権限境界 `pva-boundary`（管理者が 1 回だけ作る）
 
 SSO のロール `pva-operator` は、権限境界 `pva-boundary` を付けた `pva-*` のロールだけを作れる。
