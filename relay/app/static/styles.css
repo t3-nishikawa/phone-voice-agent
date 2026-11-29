@@ -330,7 +330,8 @@ main {
 
   input {
     flex: 1;
-    min-inline-size: 0;
+    /* Not its default 20-character width, which would set the page's minimum width. */
+    inline-size: 0;
     block-size: 3rem;
     padding: 0;
     border: 0;
