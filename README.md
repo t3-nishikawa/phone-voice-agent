@@ -15,6 +15,7 @@ Twilio ─(Media Streams)─ relay ─(WS 待機プール)─ bridge ─(WebRTC)
 | `voice-infra/compose.yml` | 本番用（EC2 1 台、ホストネットワーク）。`.env.example` を `.env` にコピーして使う |
 | `tools/mock_models/` | OpenAI 互換のモック STT / LLM / TTS（リクエストを JSON Lines で記録） |
 | `tools/` | 偽 Twilio クライアント、発話サンプル取得、VAD 確認、E2E |
+| `web/` | ブラウザのマイクで agent と話すページと、LiveKit のトークンを発行する FastAPI（ローカル用） |
 | `colab/gateway/` | 実モデルの OpenAI 互換 gateway（faster-whisper、Ollama、Style-Bert-VITS2）と、起動スクリプト `start.py` |
 | `colab/voice_models.ipynb` | Colab の T4 で gateway を動かし、ngrok で公開するノートブック |
 | `colab/ops/` | ノートブックと同じことをコマンドで行う `up` / `down` / `status` と、Colab に向けた E2E |
@@ -32,6 +33,8 @@ Twilio ─(Media Streams)─ relay ─(WS 待機プール)─ bridge ─(WebRTC)
 (cd voice-infra/agent && uv run python -m livekit.agents download-files && uv run pytest)  # 実プラグイン × モック
 (cd tools && uv run pytest)               # 偽 Twilio ⇔ 実 relay ⇔ 実 bridge（LiveKit の代わりにエコー）
 (cd colab/gateway && uv run pytest)       # gateway の HTTP 契約（偽のモデルと偽の Ollama、GPU 不要）
+(cd web && uv run pytest)                 # トークンのクレーム（ルーム、identity、agent のディスパッチ、有効期限）とヘッダー
+node --test web/tests/                    # ブラウザの通話の状態機械（Node 20 以上）
 ```
 
 agent の契約テストのうち `tests/test_gateway_contract.py` は、`MODELS_BASE_URL` を設定したときだけ、動いている gateway に対して走る（手順は次の節）。
@@ -49,6 +52,40 @@ uv run python e2e.py               # 5 つの合否条件と、発話終了 → 
 `--calls 5` で 5 回続けて発信し、遅延の中央値・最小・最大を出す。終わったら
 `docker compose -f compose.local.yml down`。モックへのリクエストは `http://localhost:8090/requests` で見られる
 （`Authorization: Bearer dev-models-key`）。
+
+## ブラウザから話す
+
+電話を使わずに、ブラウザのマイクで agent と話せる。`compose.local.yml` の `web` が、ページと `POST /api/token` を
+http://localhost:8000 で出す（localhost にだけ公開）。トークンは通話ごとに新しいルームを作り、agent のディスパッチを
+載せる。API シークレットはブラウザに渡らない。
+
+```sh
+docker compose -f compose.local.yml up -d --build --wait
+```
+
+http://localhost:8000 を開いて「通話を始める」を押し、マイクを許可する。モックの STT は何を話しても
+「明日の天気を教えてください。」を返す。`compose.models.yml` を重ねた構成でも、同じページで実モデルと話せる。
+
+ブラウザの E2E は、Playwright の headless Chromium に発話サンプル（`tools/.data/`）をマイクとして渡す。
+
+```sh
+cd web
+uv run playwright install chromium
+uv run python e2e.py --screenshots /tmp/web-shots   # in-call、listening → thinking → speaking、書き起こし、ミュート、終話でルームが消える
+uv run python e2e.py --expect-error mic-denied      # マイクをブロックしたときの表示
+docker compose -f ../compose.local.yml stop agent   # エージェントが来ないときの表示（15 秒待つ）
+uv run python e2e.py --expect-error no-agent
+docker compose -f ../compose.local.yml start agent
+```
+
+ホストのブラウザが LiveKit に届くように、ローカルの livekit は 127.0.0.1 の ICE 候補も出す（`NODE_IP` と
+`LIVEKIT_RTC_ADVERTISE_INTERNAL_IP`）。コンテナのアドレスの候補も残るので、bridge と agent は今までどおりつながる。
+
+本番の LiveKit にブラウザからつなぐ仕組みは作っていない。本番の LiveKit はプライベートサブネットにあり、CloudFront は
+WebRTC のメディアを運べない。つなぐなら、SSM のポートフォワードで 7880（シグナリング）と 7881（ICE over TCP）を
+手元の localhost に持ってくる。SSM は TCP しか通さないので、UDP の 7882 は使えない。そのうえで本番の LiveKit にも
+ローカルと同じく 127.0.0.1 の候補を出させ（`NODE_IP` と `LIVEKIT_RTC_ADVERTISE_INTERNAL_IP`）、`web` を手元で本番の
+API キーで動かす（`LIVEKIT_PUBLIC_URL=ws://localhost:7880`）。トークンは手元で署名するだけで、LiveKit の API は呼ばない。
 
 ## 実モデルをローカルの GPU で動かす
 
