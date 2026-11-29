@@ -13,6 +13,7 @@ livekit for network; mic-denied blocks the mic itself). Exits non-zero if a chec
 
 import argparse
 import asyncio
+import os
 import sys
 import tempfile
 import time
@@ -214,8 +215,8 @@ def main() -> None:
     parser.add_argument("--expect-error", choices=["mic-denied", "no-agent", "network"])
     parser.add_argument("--screenshots", type=Path, help="save light/dark, desktop/390 px screenshots here")
     parser.add_argument("--livekit-url", default="http://localhost:7880")
-    parser.add_argument("--livekit-api-key", default="devkey")
-    parser.add_argument("--livekit-api-secret", default="devsecret-for-local-e2e-only-0000")
+    parser.add_argument("--livekit-api-key", default=os.environ.get("LIVEKIT_API_KEY", "devkey"))
+    parser.add_argument("--livekit-api-secret", default=os.environ.get("LIVEKIT_API_SECRET", "devsecret-for-local-e2e-only-0000"))
     args = parser.parse_args()
     if not args.speech.exists():
         sys.exit(f"{args.speech} is missing; run `uv run python -I fetch_speech.py` in tools/ first")

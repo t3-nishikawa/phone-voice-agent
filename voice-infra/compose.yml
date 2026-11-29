@@ -10,6 +10,10 @@ services:
     command: ["--config", "/etc/livekit.yaml"]
     environment:
       LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      # Also advertise 127.0.0.1 so a browser can reach ICE/TCP 7881 through an SSM port forward
+      # (infra/ops/web.sh). The bridge and agent are on this host, so they reach it too.
+      NODE_IP: 127.0.0.1
+      LIVEKIT_RTC_ADVERTISE_INTERNAL_IP: "true"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     restart: unless-stopped
