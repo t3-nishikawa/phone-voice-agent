@@ -217,7 +217,7 @@ html, body {
   margin: 0;
   font-size: 8.5pt;
   line-height: 1.56;
-  text-align: justify;
+  text-align: left;
 }
 .keywords {
   margin-top: 4.5pt;
@@ -303,8 +303,7 @@ h3 {
 
 p {
   margin: 0 0 5pt 0;
-  text-align: justify;
-  text-justify: inter-ideograph;
+  text-align: left;
   orphans: 3;
   widows: 3;
 }
@@ -315,7 +314,7 @@ ul, ol {
 }
 li {
   margin-bottom: 2.2pt;
-  text-align: justify;
+  text-align: left;
 }
 li b, p b {
   font-family: "TeXMincho", serif;
@@ -496,7 +495,7 @@ figcaption {
   color: #1e293b;
   margin-top: 3.5pt;
   line-height: 1.44;
-  text-align: justify;
+  text-align: left;
 }
 figcaption b {
   font-family: "TeXGothic", sans-serif;
