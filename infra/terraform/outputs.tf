@@ -21,7 +21,3 @@ output "artifact_bucket" {
 output "relay_instance_id" {
   value = aws_instance.relay.id
 }
-
-output "voice_instance_id" {
-  value = aws_instance.voice.id
-}

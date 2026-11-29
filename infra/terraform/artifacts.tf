@@ -38,21 +38,15 @@ resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
   }
 }
 
-# Values Terraform owns. infra/ops/stack.sh secrets writes the rest under the same paths.
+# Values Terraform owns. infra/ops/stack.sh secrets writes the rest under the same path.
 resource "aws_ssm_parameter" "origin_secret" {
-  name  = "${local.param_prefix}/relay/ORIGIN_SECRET"
+  name  = "${local.param_prefix}/ORIGIN_SECRET"
   type  = "SecureString"
   value = random_password.origin_secret.result
 }
 
 resource "aws_ssm_parameter" "relay_public_url" {
-  name  = "${local.param_prefix}/relay/RELAY_PUBLIC_URL"
+  name  = "${local.param_prefix}/RELAY_PUBLIC_URL"
   type  = "String"
   value = "https://${aws_cloudfront_distribution.relay.domain_name}"
-}
-
-resource "aws_ssm_parameter" "relay_bridge_url" {
-  name  = "${local.param_prefix}/voice/RELAY_BRIDGE_URL"
-  type  = "String"
-  value = "wss://${aws_cloudfront_distribution.relay.domain_name}/bridge"
 }

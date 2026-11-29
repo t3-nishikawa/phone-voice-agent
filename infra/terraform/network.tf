@@ -21,13 +21,6 @@ resource "aws_subnet" "public" {
   tags                    = { Name = "${local.name}-public" }
 }
 
-resource "aws_subnet" "private" {
-  vpc_id            = aws_vpc.main.id
-  cidr_block        = "10.40.1.0/24"
-  availability_zone = local.az
-  tags              = { Name = "${local.name}-private" }
-}
-
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.main.id
   tags   = { Name = "${local.name}-public" }
@@ -42,22 +35,6 @@ resource "aws_route" "public_default" {
 resource "aws_route_table_association" "public" {
   subnet_id      = aws_subnet.public.id
   route_table_id = aws_route_table.public.id
-}
-
-resource "aws_route_table" "private" {
-  vpc_id = aws_vpc.main.id
-  tags   = { Name = "${local.name}-private" }
-}
-
-resource "aws_route" "private_default" {
-  route_table_id         = aws_route_table.private.id
-  destination_cidr_block = "0.0.0.0/0"
-  network_interface_id   = aws_instance.nat.primary_network_interface_id
-}
-
-resource "aws_route_table_association" "private" {
-  subnet_id      = aws_subnet.private.id
-  route_table_id = aws_route_table.private.id
 }
 
 data "aws_ec2_managed_prefix_list" "cloudfront" {
@@ -78,32 +55,8 @@ resource "aws_vpc_security_group_ingress_rule" "relay_http" {
   to_port           = 80
 }
 
-resource "aws_security_group" "nat" {
-  name        = "${local.name}-nat"
-  description = "Forward traffic from the private subnet"
-  vpc_id      = aws_vpc.main.id
-}
-
-resource "aws_vpc_security_group_ingress_rule" "nat_from_private" {
-  security_group_id = aws_security_group.nat.id
-  cidr_ipv4         = aws_subnet.private.cidr_block
-  ip_protocol       = "-1"
-}
-
-resource "aws_security_group" "voice" {
-  name        = "${local.name}-voice"
-  description = "No inbound; LiveKit, bridge and agent talk over localhost"
-  vpc_id      = aws_vpc.main.id
-}
-
-resource "aws_vpc_security_group_egress_rule" "all" {
-  for_each = {
-    relay = aws_security_group.relay.id
-    nat   = aws_security_group.nat.id
-    voice = aws_security_group.voice.id
-  }
-
-  security_group_id = each.value
+resource "aws_vpc_security_group_egress_rule" "relay_egress" {
+  security_group_id = aws_security_group.relay.id
   cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "-1"
 }

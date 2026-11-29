@@ -1,22 +1,18 @@
 #!/bin/bash
-# Runs on an instance through SSM Run Command (infra/ops/stack.sh up sends it):
-#   remote-deploy.sh <relay|voice> <git sha>
-# Expects /opt/pva/releases/<sha>.tar.gz. Unpacks it, writes .env from SSM Parameter Store,
-# then builds and starts the role's compose project. Safe to rerun.
+# Runs on the relay through SSM Run Command (infra/ops/stack.sh up sends it):
+#   remote-deploy.sh <git sha>
+# Expects /opt/pva/releases/<sha>.tar.gz. Unpacks it, writes the relay's .env from SSM Parameter Store,
+# then builds and starts infra/relay/compose.yml. Safe to rerun.
 set -euo pipefail
 
-role=$1
-sha=$2
+sha=$1
 region=ap-northeast-1
-params=/phone-voice-agent
+params=/phone-voice-agent/relay
 releases=/opt/pva/releases
 release=$releases/$sha
-
-case $role in
-  relay) example=relay/.env.example env_file=infra/relay/.env compose=infra/relay/compose.yml ;;
-  voice) example=voice-infra/.env.example env_file=voice-infra/.env compose=voice-infra/compose.yml ;;
-  *) echo "unknown role: $role" >&2; exit 2 ;;
-esac
+example=relay/.env.example
+env_file=infra/relay/.env
+compose=infra/relay/compose.yml
 
 if [[ ! -f $release/.unpacked ]]; then
   rm -rf "$release.tmp"
@@ -28,19 +24,18 @@ if [[ ! -f $release/.unpacked ]]; then
 fi
 rm -f "$release.tar.gz"
 
-# On first boot user_data may still be installing Docker. Rerun it if it never finished.
+# On first boot user_data may still be installing Docker. Rerun it: it finishes a run that failed
+# halfway and is a no-op once everything is in place.
 cloud-init status --wait >/dev/null || true
-docker compose version >/dev/null 2>&1 || bash "$release/infra/terraform/bootstrap.sh"
+bash "$release/infra/terraform/bootstrap.sh" >/dev/null
 
-# .env = the role's .env.example with every key that SSM holds (shared + role) replaced.
+# .env = relay/.env.example with every key that SSM holds replaced.
 declare -A values=()
-for scope in shared "$role"; do
-  out=$(aws ssm get-parameters-by-path --region "$region" --path "$params/$scope" --with-decryption \
-    --query 'Parameters[].[Name,Value]' --output text)
-  while IFS=$'\t' read -r name value; do
-    [[ -n $name ]] && values[${name##*/}]=$value
-  done <<<"$out"
-done
+out=$(aws ssm get-parameters-by-path --region "$region" --path "$params" --with-decryption \
+  --query 'Parameters[].[Name,Value]' --output text)
+while IFS=$'\t' read -r name value; do
+  [[ -n $name ]] && values[${name##*/}]=$value
+done <<<"$out"
 
 umask 077
 tmp=$(mktemp "$release/$env_file.XXXXXX")
@@ -59,7 +54,7 @@ tmp=$(mktemp "$release/$env_file.XXXXXX")
   done
 } >"$tmp"
 
-missing=$(grep -E '^[A-Z_]+=.*(change-me|example-name|dxxxxxxxxxxxxx)' "$tmp" | cut -d= -f1 | xargs || true)
+missing=$(grep -E '^[A-Z_]+=.*(change-me|dxxxxxxxxxxxxx)' "$tmp" | cut -d= -f1 | xargs || true)
 if [[ -n $missing ]]; then
   rm -f "$tmp"
   echo "SSM has no value for: $missing (run infra/ops/stack.sh secrets)" >&2
@@ -67,7 +62,7 @@ if [[ -n $missing ]]; then
 fi
 mv "$tmp" "$release/$env_file"
 
-log=/opt/pva/deploy-$role.log
+log=/opt/pva/deploy.log
 if ! docker compose -f "$release/$compose" up -d --build --wait --wait-timeout 900 --remove-orphans >"$log" 2>&1; then
   tail -n 60 "$log" >&2
   exit 1
