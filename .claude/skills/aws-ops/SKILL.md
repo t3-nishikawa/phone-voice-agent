@@ -15,7 +15,7 @@ AWS が受け持つのは WebSocket の中継だけ。Twilio と Colab の bridg
 - relay: EC2 `pva-relay`（t4g.micro、gp3 10 GB）と、その起動状態。IAM ロールとインスタンスプロファイル `pva-relay`（権限境界 `pva-boundary` 付き）
 - CloudFront: 動いている間は relay の公開 DNS 名を、止めている間は S3 バケットをオリジンにする。配布の URL は変わらない
 - S3 `pva-artifacts-823447272413`: リリースの tarball（7 日で消える）
-- SSM Parameter Store: relay が読むのは `/phone-voice-agent/relay/` だけ。Terraform が `ORIGIN_SECRET` と `RELAY_PUBLIC_URL` を、`stack.sh secrets` が `BRIDGE_TOKEN` と `TWILIO_AUTH_TOKEN` を書く
+- SSM Parameter Store: relay が読むのは `/phone-voice-agent/relay/` だけ。Terraform が `ORIGIN_SECRET` と `RELAY_PUBLIC_URL` を、`stack.sh secrets` が `BRIDGE_TOKEN`、`BROWSER_KEY`、`TWILIO_AUTH_TOKEN` を書く
 
 ## 決まりごと
 
@@ -23,7 +23,7 @@ AWS が受け持つのは WebSocket の中継だけ。Twilio と Colab の bridg
 - 自動判定で `stack.sh` の実行が拒否されたら、回り道をしない。利用者に `/permissions` で `Bash(infra/ops/stack.sh:*)` を許可してもらうか、`! <コマンド>` で本人に実行してもらう
 - 秘密は `~/.config/phone-voice-agent/secrets.env`（権限 600、リポジトリの外）にだけ置く。値を表示しない。コマンドラインの引数やログにも出さない
 - Terraform に秘密を渡さない。SSM のパラメーターは `stack.sh secrets` が作る。例外は CloudFront の `X-Origin-Secret` で、state（git 管理）に入る
-- `BRIDGE_TOKEN` は Colab の bridge にも同じ値を渡す。`secrets.env` になければ `secrets` が生成する
+- `BRIDGE_TOKEN` は Colab の bridge にも同じ値を渡す。`BROWSER_KEY` はブラウザの通話ページ（`/browser/`）に入れる接続キー。どちらも `secrets.env` になければ `secrets` が生成する
 - 使い終わったら `stack.sh down` で止める。止めている間の費用は EBS の約 $0.96/月だけ
 
 ## 接続
@@ -57,7 +57,7 @@ AWS が受け持つのは WebSocket の中継だけ。Twilio と Colab の bridg
 | コマンド | すること |
 | --- | --- |
 | `infra/ops/stack.sh plan [on\|off]` | apply で何が変わるかを表示する（AWS に書き込まない） |
-| `infra/ops/stack.sh secrets` | `secrets.env` の `BRIDGE_TOKEN`（なければ生成）と `TWILIO_AUTH_TOKEN` を `/phone-voice-agent/relay/` に書く。値が同じなら書かない。`/phone-voice-agent/` の下で `relay/` 以外にあるパラメーターは消す |
+| `infra/ops/stack.sh secrets` | `secrets.env` の `BRIDGE_TOKEN` と `BROWSER_KEY`（なければ生成）、`TWILIO_AUTH_TOKEN` を `/phone-voice-agent/relay/` に書く。値が同じなら書かない。`/phone-voice-agent/` の下で `relay/` 以外にあるパラメーターは消す |
 | `infra/ops/stack.sh up` | relay を起動し、CloudFront のオリジンを relay の新しい DNS 名に替え、配備を待ち、コードを配り、`/healthz` が JSON を返すのを確かめ、state を commit して push する。`idle_bridges` は 0 でもよい（bridge は Colab から来る） |
 | `infra/ops/stack.sh down` | relay を止め、state を commit して push する |
 | `infra/ops/stack.sh destroy` | 全部消す（確認の入力がある）。SSM のパラメーターは残る |

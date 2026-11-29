@@ -161,21 +161,26 @@ cmd_destroy() {
 
 secret() { sed -n "s/^$1=//p" "$secrets_file" | tail -n 1; }
 
+# Appends a random value for $1 to the secrets file unless it already has one. Never prints it.
+generate() {
+  [[ -z $(secret "$1") ]] || return 0
+  printf '%s=%s\n' "$1" "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')" >>"$secrets_file"
+  log "generated $1 in $secrets_file ($2)"
+}
+
 cmd_secrets() {
   [[ -f $secrets_file ]] || fail "$secrets_file not found"
   chmod 600 "$secrets_file"
   [[ -z $(tail -c 1 "$secrets_file") ]] || echo >>"$secrets_file"
-  if [[ -z $(secret BRIDGE_TOKEN) ]]; then
-    printf 'BRIDGE_TOKEN=%s\n' "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')" >>"$secrets_file"
-    log "generated BRIDGE_TOKEN in $secrets_file (the Colab bridge needs the same value)"
-  fi
+  generate BRIDGE_TOKEN "the Colab bridge needs the same value"
+  generate BROWSER_KEY "enter it on https://<CloudFront>/browser/"
 
   require_aws
   local scratch key value current stale name
   scratch=$(mktemp -d)
   trap "rm -rf -- '$scratch'" EXIT
   # ORIGIN_SECRET and RELAY_PUBLIC_URL come from Terraform (infra/terraform/artifacts.tf).
-  for key in BRIDGE_TOKEN TWILIO_AUTH_TOKEN; do
+  for key in BRIDGE_TOKEN BROWSER_KEY TWILIO_AUTH_TOKEN; do
     value=$(secret "$key")
     if [[ -z $value ]]; then
       log "TWILIO_AUTH_TOKEN is not set, so the relay will not check Twilio signatures"
