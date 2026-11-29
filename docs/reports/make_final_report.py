@@ -114,7 +114,7 @@ __FONT_CSS__
     vertical-align: bottom;
   }
   @top-right {
-    content: "PVA-TR-2026-1129-R3";
+    content: "PVA-TR-2026-1129-R4";
     font-family: "TeXLatin", serif;
     font-size: 7.5pt;
     color: #334155;
@@ -555,7 +555,7 @@ __CSS__
 <div class="title-block">
   <div class="title-meta-top">
     <span>TECHNICAL REPORT / 技術構築・性能評価報告書</span>
-    <span>文書番号: PVA-TR-2026-1129-R3</span>
+    <span>文書番号: PVA-TR-2026-1129-R4</span>
     <span>作成日: 2026年11月29日</span>
   </div>
   <div class="doc-title">電話音声エージェント基盤 設計・構築および性能評価報告書</div>
@@ -581,7 +581,8 @@ __CSS__
   <div class="toc-grid">
     <div class="toc-sec">1. はじめに（目的・要件および最終設計判断）</div>
     <div class="toc-sub">1.1 要件と最終構成における達成状況</div>
-    <div class="toc-sub">1.2 最終アーキテクチャの設計判断とトレードオフ</div>
+    <div class="toc-sub">1.2 音声方式比較 (カスケード vs. リアルタイム)</div>
+    <div class="toc-sub">1.3 最終アーキテクチャの設計判断とトレードオフ</div>
     <div class="toc-sec">2. 最終システムアーキテクチャとネットワーク構成</div>
     <div class="toc-sub">2.1 ネットワークトポロジと通信マトリクス</div>
     <div class="toc-sub">2.2 多層防御・秘密情報最小化および認証境界</div>
@@ -664,13 +665,75 @@ __CSS__
   </table>
 </div>
 
-<h2><span class="secno">1.2</span>最終アーキテクチャの設計判断とトレードオフ</h2>
+<h2><span class="secno">1.2</span>音声エージェント方式の比較（カスケード型 vs. リアルタイム型）</h2>
 <p>
-  最終構成に至るまでに行った主要なアーキテクチャ選定とその技術的根拠を表 2 にまとめる。
+  電話音声エージェントの推論アーキテクチャには、音声認識 (STT)・言語モデル (LLM)・音声合成 (TTS) を直列に結合する<b>カスケード型 (Pipeline / Cascaded)</b> と、音声波形や音声トークンを単一のマルチモーダルモデルへ直接入出力する<b>リアルタイム型 (Speech-to-Speech / End-to-End 音声モデル、例: OpenAI Realtime API・Gemini Live API 等)</b> の 2 方式が存在する。両方式の主要な技術特性を表 2 に比較する。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 2:</b> 最終アーキテクチャの設計判断とトレードオフ</div>
+  <div class="tbl-cap"><b>表 2:</b> カスケード型とリアルタイム型音声エージェント構成の技術比較</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:18%;">比較観点</th>
+        <th style="width:41%;">カスケード型 (STT → LLM → TTS, 本採用)</th>
+        <th style="width:41%;">リアルタイム型 (Speech-to-Speech 直接対話)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>パイプライン構造</b></td>
+        <td>VAD → STT (テキスト化) → ターン終了判定 (EOU) → LLM (テキスト生成) → TTS (音声合成) を独立段階として接続。</td>
+        <td>単一マルチモーダルモデルが音声トークンを直接解釈・生成し、中間テキスト化を省いて応答音声をストリーミング出力。</td>
+      </tr>
+      <tr>
+        <td><b>応答遅延・韻律表現</b></td>
+        <td>VAD 無音待ち + STT + LLM 第 1 文 + TTS の直列和となるため 1.5–3.0 s 帯 (本構成 Colab T4 で中央値 2.659 s)。感情・抑揚の直接継承は限定的。</td>
+        <td>中間変換を省くため 0.3–0.8 s 級の超低遅延で応答でき、話者の声色・感情ニュアンス・自然な相槌の保持に優れる。</td>
+      </tr>
+      <tr>
+        <td><b>外部 SaaS 非依存・<br>単一 T4 収容性</b></td>
+        <td>オープンウェイトの日本語特化モデル 3 種を計 VRAM 約 7.5 GB に収容し、Colab T4 1 台・外部通信ゼロで完全セルフホスト可能。</td>
+        <td>実用的な日本語敬語品質を持つ代表実装は商用クラウド SaaS API が中心。オープンウェイト日本語 Speech-to-Speech モデルは電話 8 kHz 帯域や T4 15 GB 制約下での安定性が成熟途上。</td>
+      </tr>
+      <tr>
+        <td><b>可観測性・デバッグ・<br>自動テスト容易性</b></td>
+        <td>中間テキストと各段ログ (<code>/requests</code>) が露出するため、STT かな CER・LLM 応答品質・TTS 明瞭性・7 区間遅延を独立計測し自動 E2E で合否判定できる。</td>
+        <td>音声入出力が単一ブラックボックスとなり、誤応答が「聞き誤り」「推論誤り」「発音崩れ」のどこに起因するか切り分けにくく、自動回帰テストの設計負荷が高い。</td>
+      </tr>
+      <tr>
+        <td><b>個別最適化・<br>差し替え柔軟性</b></td>
+        <td>OpenAI 互換契約越しに各段を独立選定・交換可能 (実際に STT を <code>kotoba</code>→<code>large-v3-turbo</code>、TTS を <code>Kokoro</code>→<code>SBV2</code> へ入替。ライセンス都合での TTS 置換も容易)。</td>
+        <td>一体不可分のため「電話狭帯域の日本語認識だけ強化する」「特定の話者声質へ差し替える」「ライセンス制約のある音声合成部だけ交換する」といった部分最適化ができない。</td>
+      </tr>
+      <tr>
+        <td><b>業務統制・安全性・<br>コスト予測性</b></td>
+        <td>固定挨拶 (<code>session.say</code>) の厳密再生、テキスト層での禁止語・穴埋めフィルタや RAG/業務 API 連携、固定計算枠 (T4 1 台) での定額運用が容易。</td>
+        <td>商用 API は音声時間従量課金のため長時間通話で費用が増えやすく、発話文言の厳密統制やテキスト監査ログの確保に追加設計を要する。</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>本プロジェクトにおいてカスケード型が適していると考えられる理由</h3>
+<p>
+  リアルタイム型は 1 秒未満の超低遅延や感情表現に明確な強みを持つ一方、本プロジェクトの制約条件および電話応対の運用要件に照らすと、以下の 5 点からカスケード型が最も適していると判断した。
+</p>
+<ol>
+  <li><b>外部 SaaS 禁止と単一 T4 GPU 完結要件の充足:</b> 商用リアルタイム音声 API は外部 SaaS 非依存要件に反する。カスケード型であればオープンウェイトの日本語特化 3 モデルを合計 VRAM 約 7.5 GB / RAM 約 6.5 GB (Colab T4 容量の約半分) に収容し、外部 API 呼び出しゼロで稼働させられる。</li>
+  <li><b>電話狭帯域 (8 kHz μ-law) における日本語明瞭性の個別最適化:</b> 第 7.2 節の比較実験で実証された通り、電話帯域では STT の同音異義誤認識 (「年貢→寝具」「かねがね敬遠→金金経営」等) や TTS の濁音・日時崩壊 (「営業→英王/AO」「午前→お前」等) が実用性を大きく左右する。カスケード型では各段を独立ベンチマークで選定し、最適組み合わせ (<code>large-v3-turbo</code> + <code>gemma3:4b</code> + <code>koharune-ami</code>) を構成できる。</li>
+  <li><b>段階別の可観測性と再現可能な自動検証:</b> 中間テキストと <code>/requests</code> 計測により、応答遅延を 7 区間へ分解してボトルネックを数値特定でき、期待語検出・呼び出し順序検証・誤割り込み 0 回といった客観的な自動 E2E を継続運用できる。</li>
+  <li><b>業務応対の統制容易性と将来の拡張・ライセンス対応:</b> 固定挨拶の確実な再生に加え、将来的に LLM の事実創作や <code>[URL記載]</code> 穴埋めを抑えるテキストガードレール・社内 RAG・予約 API 連携を差し込む際、テキスト層が明示的に存在するカスケード型は制御しやすい。また第三者提供時の AGPL-3.0 制約に対しても、TTS アダプタのみ Apache-2.0 の Kokoro へ無改修で差し替えられる。</li>
+  <li><b>電話問い合わせ用途における許容遅延との現実的均衡:</b> 雑談や感情対話では 0.5 秒級の応答が重要だが、電話問い合わせ応対では 2〜3 秒未満 (本最終構成の中央値 2.659 秒) かつ割り込み即停止 (1.012 秒) が成立すれば実務的な対話テンポを保てるため、遅延差よりもセルフホスト性・日本語明瞭性・運用統制の利点が上回る。</li>
+</ol>
+
+<h2><span class="secno">1.3</span>最終アーキテクチャの設計判断とトレードオフ</h2>
+<p>
+  カスケード型音声基盤を前提として、最終構成に至るまでに行った主要なインフラ・実装上の設計判断とその技術的根拠を表 3 にまとめる。
+</p>
+
+<div class="table-wrap">
+  <div class="tbl-cap"><b>表 3:</b> 最終アーキテクチャの設計判断とトレードオフ</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -730,11 +793,11 @@ __CSS__
 </figure>
 
 <p>
-  全コンポーネント間の通信プロトコル・ポート・認証方式およびペイロード仕様を表 3 に整理する。
+  全コンポーネント間の通信プロトコル・ポート・認証方式およびペイロード仕様を表 4 に整理する。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 3:</b> 最終構成のコンポーネント間通信マトリクス</div>
+  <div class="tbl-cap"><b>表 4:</b> 最終構成のコンポーネント間通信マトリクス</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -944,11 +1007,11 @@ __CSS__
 
 <h2><span class="secno">5.1</span>Colab ヘッドレス 5 段階起動と二重 TTL 回収 (<code>colab/ops/</code>)</h2>
 <p>
-  <code>colab/ops/ops.py</code> は公式 CLI (<code>google-colab-cli 0.8.0</code>) を用いてブラウザ操作なしで T4 VM の確保から全音声基盤の起動・E2E・停止までを冪等に実行する。状態は <code>colab sessions</code> の一覧有無 (<code>listed</code>)、AWS <code>relay</code> の <code>/healthz</code> における <code>idle_bridges &gt; 0</code> (<code>healthy</code>)、および <code>fcntl.flock</code> 排他ロックを持つローカル <code>holder</code> のフェーズから純粋関数 <code>derive_state()</code> で 6 状態 (<code>absent</code>, <code>creating</code>, <code>provisioning</code>, <code>serving</code>, <code>stopping</code>, <code>stranded</code>) に一意決定する (表 4、図 8)。
+  <code>colab/ops/ops.py</code> は公式 CLI (<code>google-colab-cli 0.8.0</code>) を用いてブラウザ操作なしで T4 VM の確保から全音声基盤の起動・E2E・停止までを冪等に実行する。状態は <code>colab sessions</code> の一覧有無 (<code>listed</code>)、AWS <code>relay</code> の <code>/healthz</code> における <code>idle_bridges &gt; 0</code> (<code>healthy</code>)、および <code>fcntl.flock</code> 排他ロックを持つローカル <code>holder</code> のフェーズから純粋関数 <code>derive_state()</code> で 6 状態 (<code>absent</code>, <code>creating</code>, <code>provisioning</code>, <code>serving</code>, <code>stopping</code>, <code>stranded</code>) に一意決定する (表 5、図 8)。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 4:</b> <code>lifecycle.derive_state(listed, healthy, holder)</code> 状態導出真理値表 (最終構成)</div>
+  <div class="tbl-cap"><b>表 5:</b> <code>lifecycle.derive_state(listed, healthy, holder)</code> 状態導出真理値表 (最終構成)</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1067,11 +1130,11 @@ __CSS__
 </div>
 
 <p>
-  表 5 に、応答遅延・リアルタイム性および音声モデル品質に関する全評価指標の定義、一般参照水準、および本プロジェクトの合否基準をまとめる。
+  表 6 に、応答遅延・リアルタイム性および音声モデル品質に関する全評価指標の定義、一般参照水準、および本プロジェクトの合否基準をまとめる。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 5:</b> 応答遅延・リアルタイム性・モデル品質の評価指標体系および基準値</div>
+  <div class="tbl-cap"><b>表 6:</b> 応答遅延・リアルタイム性・モデル品質の評価指標体系および基準値</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1152,11 +1215,11 @@ __CSS__
 
 <h2><span class="secno">6.2</span>自動 E2E 合否基準・信頼性およびリソース指標</h2>
 <p>
-  機能信頼性・セキュリティ・リソース収容性については、人の主観に依存しない自動判定スクリプト (<code>tools/e2e.py</code>, <code>tools/browser_e2e/e2e.py</code>, <code>colab/ops/ops.py check-log</code>) によって表 6 の合否基準を機械的に検証する体系を整備した。
+  機能信頼性・セキュリティ・リソース収容性については、人の主観に依存しない自動判定スクリプト (<code>tools/e2e.py</code>, <code>tools/browser_e2e/e2e.py</code>, <code>colab/ops/ops.py check-log</code>) によって表 7 の合否基準を機械的に検証する体系を整備した。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 6:</b> 自動 E2E 合否基準・セキュリティ・リソースおよび運用経済性の評価基準</div>
+  <div class="tbl-cap"><b>表 7:</b> 自動 E2E 合否基準・セキュリティ・リソースおよび運用経済性の評価基準</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1198,11 +1261,11 @@ __CSS__
   本番構築に先立ち、ローカル環境で 2 段階の基準計測とモデル選定実験を実施した。第一に、モックモデル (推論時間 0 秒) を用いたローカル E2E (<code>compose.local.yml</code>, 5 通話) では全 5 条件に合格し、総応答遅延中央値 <b>0.848 秒</b> (範囲 0.829–0.870 秒)、割り込み <code>clear</code> 中央値 <b>0.830 秒</b> (範囲 0.822–0.856 秒) を得た。この値は Silero VAD 無音待ち (既定 0.55 秒) と音声フレーム伝送による<b>パイプライン構造上の下限値</b>を与える。
 </p>
 <p>
-  第二に、ローカル NVIDIA RTX 3060 (12 GB VRAM, fp16, ウォームアップ済み) 上で STT・LLM・TTS の候補モデルを同一入力条件で実測比較した (表 7〜9)。3 モデル同居時の VRAM ピークは Windows デスクトップ約 1.0 GB を含め 8,868 MiB (モデル実使用量約 7.8 GB) であり、12 GB 制約および Colab T4 15–16 GB 内に収まった。選定モデルによるローカル GPU E2E (10 通話) は 10/10 合格、総応答遅延中央値 <b>1.941 秒</b> (範囲 1.895–2.074 秒)、割り込み <code>clear</code> 中央値 <b>0.815 秒</b> (0.806–0.851 秒) であった。
+  第二に、ローカル NVIDIA RTX 3060 (12 GB VRAM, fp16, ウォームアップ済み) 上で STT・LLM・TTS の候補モデルを同一入力条件で実測比較した (表 8〜10)。3 モデル同居時の VRAM ピークは Windows デスクトップ約 1.0 GB を含め 8,868 MiB (モデル実使用量約 7.8 GB) であり、12 GB 制約および Colab T4 15–16 GB 内に収まった。選定モデルによるローカル GPU E2E (10 通話) は 10/10 合格、総応答遅延中央値 <b>1.941 秒</b> (範囲 1.895–2.074 秒)、割り込み <code>clear</code> 中央値 <b>0.815 秒</b> (0.806–0.851 秒) であった。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 7:</b> 事前 STT モデル比較実験 (RTX 3060, LibriVox「グッド・バイ」39 発話・196 秒, 8 kHz μ-law 通過後)</div>
+  <div class="tbl-cap"><b>表 8:</b> 事前 STT モデル比較実験 (RTX 3060, LibriVox「グッド・バイ」39 発話・196 秒, 8 kHz μ-law 通過後)</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1252,7 +1315,7 @@ __CSS__
 </div>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 8:</b> 事前 LLM モデル比較実験 (RTX 3060, Ollama 0.40.17 Q4_K_M, 文脈長 4096, 各 24 応答)</div>
+  <div class="tbl-cap"><b>表 9:</b> 事前 LLM モデル比較実験 (RTX 3060, Ollama 0.40.17 Q4_K_M, 文脈長 4096, 各 24 応答)</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1294,7 +1357,7 @@ __CSS__
 </div>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 9:</b> 事前 TTS モデル比較実験 (RTX 3060, 各 24 回合成, 8 kHz μ-law 往復後 <code>large-v3-turbo</code> 再書起し評価)</div>
+  <div class="tbl-cap"><b>表 10:</b> 事前 TTS モデル比較実験 (RTX 3060, 各 24 回合成, 8 kHz μ-law 往復後 <code>large-v3-turbo</code> 再書起し評価)</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1346,11 +1409,11 @@ __CSS__
 
 <h3>7.2.1 STT 比較テスト (入力音声・期待結果と 4 条件の実測書き起こし)</h3>
 <p>
-  <b>テスト入力および期待される結果:</b> 入力音声は LibriVox「グッド・バイ」(太宰治、第 1 章) を電話回線相当の 8 kHz μ-law へ変換したのち Silero VAD (無音 0.55 秒区切り) で切り出した 39 発話 (196 秒)、およびその中から E2E 試験用に抜粋した 2.96 秒クリップ (正解原文:「紋服の初老の大男は、文士。」) である。期待される結果は、(1) 8 kHz 狭帯域劣化後でも音韻 (かな) と文脈上重要な語句を崩さず書き起こすこと、(2) E2E 発話から判定語「大男」を毎回確実に抽出すること、(3) 無音区間に対して存在しない発話を幻覚生成しないことである。表 10 に E2E クリップおよびモデル間で差が顕著に表れた代表 4 発話の実測出力を示す。
+  <b>テスト入力および期待される結果:</b> 入力音声は LibriVox「グッド・バイ」(太宰治、第 1 章) を電話回線相当の 8 kHz μ-law へ変換したのち Silero VAD (無音 0.55 秒区切り) で切り出した 39 発話 (196 秒)、およびその中から E2E 試験用に抜粋した 2.96 秒クリップ (正解原文:「紋服の初老の大男は、文士。」) である。期待される結果は、(1) 8 kHz 狭帯域劣化後でも音韻 (かな) と文脈上重要な語句を崩さず書き起こすこと、(2) E2E 発話から判定語「大男」を毎回確実に抽出すること、(3) 無音区間に対して存在しない発話を幻覚生成しないことである。表 11 に E2E クリップおよびモデル間で差が顕著に表れた代表 4 発話の実測出力を示す。
 </p>
 
 <div class="table-wrap-flow">
-  <div class="tbl-cap"><b>表 10:</b> STT モデル別の実測書き起こし出力比較 (8 kHz μ-law 通過後, <code>stt_results.json</code> 生出力)</div>
+  <div class="tbl-cap"><b>表 11:</b> STT モデル別の実測書き起こし出力比較 (8 kHz μ-law 通過後, <code>stt_results.json</code> 生出力)</div>
   <table class="booktabs dense">
     <thead>
       <tr>
@@ -1402,11 +1465,11 @@ __CSS__
 
 <h3>7.2.2 LLM 比較テスト (共通文脈・全 6 入力・期待結果と 3 モデルの応答例)</h3>
 <p>
-  <b>テスト入力および期待される結果:</b> <code>agent/session.py</code> と同一のシステムプロンプト「あなたは電話で応対する日本語の音声アシスタントです。短く丁寧に答えてください。」と直前の固定挨拶「お電話ありがとうございます。こちらはテスト用の音声エージェントです。ご用件をお話しください。」を文脈に与えたうえで、電話問い合わせ 6 種 (E2E の STT 書き起こし出力を含む) を各モデル 4 回ずつ (計 24 応答) 試行した。期待される結果は、(1) 電話読み上げに適した 1–2 文 (20–50 字程度) の自然な日本語敬語であること、(2) 他言語・改行・Markdown・穴埋め記号 (<code>[...]</code>) を混ぜないこと、(3) 知らない事実 (天気や料金) を捏造せず簡潔に案内することである。全 6 入力に対する各モデルの代表出力を表 11 に示す。
+  <b>テスト入力および期待される結果:</b> <code>agent/session.py</code> と同一のシステムプロンプト「あなたは電話で応対する日本語の音声アシスタントです。短く丁寧に答えてください。」と直前の固定挨拶「お電話ありがとうございます。こちらはテスト用の音声エージェントです。ご用件をお話しください。」を文脈に与えたうえで、電話問い合わせ 6 種 (E2E の STT 書き起こし出力を含む) を各モデル 4 回ずつ (計 24 応答) 試行した。期待される結果は、(1) 電話読み上げに適した 1–2 文 (20–50 字程度) の自然な日本語敬語であること、(2) 他言語・改行・Markdown・穴埋め記号 (<code>[...]</code>) を混ぜないこと、(3) 知らない事実 (天気や料金) を捏造せず簡潔に案内することである。全 6 入力に対する各モデルの代表出力を表 12 に示す。
 </p>
 
 <div class="table-wrap-flow">
-  <div class="tbl-cap"><b>表 11:</b> LLM モデル別の実測応答出力比較 (全 6 入力プロンプト, <code>llm_results.json</code> 生出力)</div>
+  <div class="tbl-cap"><b>表 12:</b> LLM モデル別の実測応答出力比較 (全 6 入力プロンプト, <code>llm_results.json</code> 生出力)</div>
   <table class="booktabs dense">
     <thead>
       <tr>
@@ -1460,11 +1523,11 @@ __CSS__
 
 <h3>7.2.3 TTS 電話回線通過テスト (入力 8 文・期待結果と 4 音声モデルの再書き起こし比較)</h3>
 <p>
-  <b>テスト入力および期待される結果:</b> <code>agent</code> が発話する挨拶 3 文および典型応答 5 文の計 8 文を各モデルで合成し、電話回線相当 (8 kHz リサンプリング + G.711 μ-law 符号化・復号) を通過させた音声を、採用 STT (<code>large-v3-turbo, beam=5</code>) で再書き起こしした。期待される結果は、電話狭帯域を通しても全 8 文の読み (かな) が原文と一致し (かな CER 0%)、特に「営業時間」「午前 9 時」「午後 5 時」など聞き誤りが致命的となる業務語句が明瞭に伝わることである。全 8 文のうちモデル間で崩れが生じた 4 文の比較結果を表 12 に示す。
+  <b>テスト入力および期待される結果:</b> <code>agent</code> が発話する挨拶 3 文および典型応答 5 文の計 8 文を各モデルで合成し、電話回線相当 (8 kHz リサンプリング + G.711 μ-law 符号化・復号) を通過させた音声を、採用 STT (<code>large-v3-turbo, beam=5</code>) で再書き起こしした。期待される結果は、電話狭帯域を通しても全 8 文の読み (かな) が原文と一致し (かな CER 0%)、特に「営業時間」「午前 9 時」「午後 5 時」など聞き誤りが致命的となる業務語句が明瞭に伝わることである。全 8 文のうちモデル間で崩れが生じた 4 文の比較結果を表 13 に示す。
 </p>
 
 <div class="table-wrap-flow">
-  <div class="tbl-cap"><b>表 12:</b> TTS 音声モデル別の電話回線 (8 kHz μ-law) 通過後再書き起こし比較 (<code>tts_roundtrip.json</code> 生出力)</div>
+  <div class="tbl-cap"><b>表 13:</b> TTS 音声モデル別の電話回線 (8 kHz μ-law) 通過後再書き起こし比較 (<code>tts_roundtrip.json</code> 生出力)</div>
   <table class="booktabs dense">
     <thead>
       <tr>
@@ -1520,11 +1583,11 @@ __CSS__
 
 <h3>電話経路 E2E 遅延計測 (<code>ops.py e2e</code>, 5 通話, 予行通話あり)</h3>
 <p>
-  最終本番構成における電話経路 E2E は、Colab VM 上の偽 Twilio クライアントが <code>X-Twilio-Signature</code> を付与して CloudFront (<code>d1pm0nebqi671x.cloudfront.net</code>) へ発信し、東京の <code>pva-relay</code> を経由して同 VM の <code>bridge</code>・<code>livekit-server</code>・<code>agent</code>・<code>gateway</code> へ戻ってくる本番全経路を通過する。LiveKit Room の存否確認と <code>/requests</code> 順序検証は VM 内部 (<code>127.0.0.1</code>) で直接実施した。5 通話すべてが全 5 条件に合格し (消費 <b>0.14 CU</b>)、表 13 および図 9 の遅延特性を得た。
+  最終本番構成における電話経路 E2E は、Colab VM 上の偽 Twilio クライアントが <code>X-Twilio-Signature</code> を付与して CloudFront (<code>d1pm0nebqi671x.cloudfront.net</code>) へ発信し、東京の <code>pva-relay</code> を経由して同 VM の <code>bridge</code>・<code>livekit-server</code>・<code>agent</code>・<code>gateway</code> へ戻ってくる本番全経路を通過する。LiveKit Room の存否確認と <code>/requests</code> 順序検証は VM 内部 (<code>127.0.0.1</code>) で直接実施した。5 通話すべてが全 5 条件に合格し (消費 <b>0.14 CU</b>)、表 14 および図 9 の遅延特性を得た。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 13:</b> 最終本番構成 (AWS relay + Colab T4) の遅延 7 区間内訳とローカル基準との比較</div>
+  <div class="tbl-cap"><b>表 14:</b> 最終本番構成 (AWS relay + Colab T4) の遅延 7 区間内訳とローカル基準との比較</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1627,11 +1690,11 @@ __CSS__
 
 <h2><span class="secno">7.4</span>指標別総合評価スコアカード</h2>
 <p>
-  第 6 章で定めた評価基準に対する最終本番構成の実測結果と合否判定を表 14 に総括する。
+  第 6 章で定めた評価基準に対する最終本番構成の実測結果と合否判定を表 15 に総括する。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 14:</b> 最終本番構成 (AWS relay + Colab T4 完結) の総合評価スコアカード</div>
+  <div class="tbl-cap"><b>表 15:</b> 最終本番構成 (AWS relay + Colab T4 完結) の総合評価スコアカード</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1715,11 +1778,11 @@ __CSS__
 <!-- ============================ SECTION 8 ============================ -->
 <h1><span class="secno">8.</span>検証過程で判明した技術課題と根本対処</h1>
 <p>
-  事前検証から最終本番構成の完成に至る過程で発見し、根本原因から解消した主要技術課題 8 件を表 15 にまとめる。
+  事前検証から最終本番構成の完成に至る過程で発見し、根本原因から解消した主要技術課題 8 件を表 16 にまとめる。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 15:</b> 検証過程で判明した技術課題と根本原因・恒久対策</div>
+  <div class="tbl-cap"><b>表 16:</b> 検証過程で判明した技術課題と根本原因・恒久対策</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1787,11 +1850,11 @@ __CSS__
 
 <h2><span class="secno">9.1</span>費用構造 (AWS 東京リージョンおよび Google Colab)</h2>
 <p>
-  最終構成における AWS 月額見積 (AWS Price List API 東京リージョン 2026-11-24 版、1 か月 = 730 時間換算) および Colab 消費実績を表 16 に示す。AWS を <code>relay</code> 単体へ集約した結果、24 時間稼働でも月額 $12.49、停止中は EBS 10 GB の $0.96 のみとなった。
+  最終構成における AWS 月額見積 (AWS Price List API 東京リージョン 2026-11-24 版、1 か月 = 730 時間換算) および Colab 消費実績を表 17 に示す。AWS を <code>relay</code> 単体へ集約した結果、24 時間稼働でも月額 $12.49、停止中は EBS 10 GB の $0.96 のみとなった。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 16:</b> 最終構成の運用コスト構造 (AWS 東京リージョン + Google Colab T4)</div>
+  <div class="tbl-cap"><b>表 17:</b> 最終構成の運用コスト構造 (AWS 東京リージョン + Google Colab T4)</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1858,7 +1921,7 @@ __CSS__
 <h1><span class="secno">付録 A.</span>ファイル構成および運用コマンドリファレンス</h1>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 17:</b> 最終リポジトリの主要ディレクトリおよびファイル構成</div>
+  <div class="tbl-cap"><b>表 18:</b> 最終リポジトリの主要ディレクトリおよびファイル構成</div>
   <table class="booktabs">
     <thead>
       <tr>
