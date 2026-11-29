@@ -50,7 +50,7 @@
     --md-inverse-on-surface: #2b3231;
   }
 
-  --md-font: "Google Sans Flex", "Noto Sans JP", system-ui, sans-serif;
+  --md-font: "Google Sans Flex", "Google Sans", "Noto Sans JP", system-ui, sans-serif;  /* installed fonts only: the page loads nothing from outside the relay */
   --md-ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --md-ease-emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
   --md-duration-short: 150ms;
