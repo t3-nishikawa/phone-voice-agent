@@ -81,11 +81,19 @@ docker compose -f ../compose.local.yml start agent
 ホストのブラウザが LiveKit に届くように、ローカルの livekit は 127.0.0.1 の ICE 候補も出す（`NODE_IP` と
 `LIVEKIT_RTC_ADVERTISE_INTERNAL_IP`）。コンテナのアドレスの候補も残るので、bridge と agent は今までどおりつながる。
 
-本番の LiveKit にブラウザからつなぐ仕組みは作っていない。本番の LiveKit はプライベートサブネットにあり、CloudFront は
-WebRTC のメディアを運べない。つなぐなら、SSM のポートフォワードで 7880（シグナリング）と 7881（ICE over TCP）を
-手元の localhost に持ってくる。SSM は TCP しか通さないので、UDP の 7882 は使えない。そのうえで本番の LiveKit にも
-ローカルと同じく 127.0.0.1 の候補を出させ（`NODE_IP` と `LIVEKIT_RTC_ADVERTISE_INTERNAL_IP`）、`web` を手元で本番の
-API キーで動かす（`LIVEKIT_PUBLIC_URL=ws://localhost:7880`）。トークンは手元で署名するだけで、LiveKit の API は呼ばない。
+実モデルと話すときは、Colab の gateway を起動し（`colab/ops`）、`compose.models.yml` を重ねて起動する。agent は本番と同じコードで、モデルも本番と同じ gateway を使う。
+
+```sh
+set -a; . ~/.config/phone-voice-agent/secrets.env; set +a
+export MODELS_BASE_URL=https://$NGROK_DOMAIN/v1
+unset LIVEKIT_API_KEY LIVEKIT_API_SECRET   # ローカルの livekit は開発用の鍵を使う
+docker compose -f compose.local.yml -f compose.models.yml up -d --build --wait
+```
+
+本番（AWS）の LiveKit にはブラウザからつながない。本番の LiveKit はプライベートサブネットにあり、CloudFront は WebRTC の
+メディアを運べない。SSM のポートフォワードで 7880（シグナリング）と 7881（ICE over TCP）を手元に持ってくる方法を
+2026-11-29 に試したが、Chromium 系のブラウザは 127.0.0.1:7881 の TCP 候補に接続せず、UDP の候補だけを試して失敗した
+（SSM は UDP を通さない）。本番につなぐには TURN サーバーを公開サブネットに置くなどの追加が要る。
 
 ## 実モデルをローカルの GPU で動かす
 
