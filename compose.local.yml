@@ -46,7 +46,14 @@ services:
       RELAY_BRIDGE_URL: ws://relay:8080/bridge
       BRIDGE_TOKEN: dev-bridge-token
       POOL_SIZE: "2"
-    depends_on: [relay, livekit]
+    depends_on:
+      relay:
+        condition: service_started
+      livekit:
+        condition: service_started
+      # the bridge's warm-up call is dispatched to the agent, so the agent must be registered first
+      agent:
+        condition: service_healthy
 
   agent:
     build: ./voice-infra/agent

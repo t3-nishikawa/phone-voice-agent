@@ -8,6 +8,7 @@ from livekit import api
 from . import livekit_leg
 from .config import Settings
 from .pool import run_pool
+from .warmup import warm_up
 
 
 async def main() -> None:
@@ -16,7 +17,9 @@ async def main() -> None:
     assert task is not None
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     async with api.LiveKitAPI(settings.livekit_url, settings.livekit_api_key, settings.livekit_api_secret) as lkapi:
-        await run_pool(settings, functools.partial(livekit_leg.join, settings, lkapi))
+        join = functools.partial(livekit_leg.join, settings, lkapi)
+        await warm_up(join)
+        await run_pool(settings, join)
 
 
 if __name__ == "__main__":
