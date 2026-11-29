@@ -191,8 +191,8 @@ def provision(code: Path, e2e: bool) -> None:
     sync([GATEWAY, AGENT, BRIDGE, *([TOOLS] if e2e else [])])
 
 
-def log_tail(name: str) -> str:
-    return "\n".join((WORK / f"{name}.log").read_text(errors="replace").splitlines()[-40:])
+def log_tail(name: str, lines: int = 40) -> str:
+    return "\n".join((WORK / f"{name}.log").read_text(errors="replace").splitlines()[-lines:])
 
 
 def check_alive() -> None:
@@ -323,7 +323,7 @@ def main(calls: int) -> bool:
     passed = timed("e2e", run_e2e, calls, keys, uploaded["TWILIO_AUTH_TOKEN"], relay_url)
     if not passed:  # the VM and its logs are gone once this exec ends
         for name in ("agent", "bridge"):
-            say(f"last lines of {name}.log:\n{log_tail(name)}")
+            say(f"last lines of {name}.log:\n{log_tail(name, 400)}")
     check_alive()
     say(resources())
     return passed
