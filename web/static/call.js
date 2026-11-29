@@ -13,6 +13,7 @@
  * @typedef {{ type: 'call' }
  *   | { type: 'room-connected' }
  *   | { type: 'agent-joined', agent: AgentState, at: number }
+ *   | { type: 'agent-timeout' }
  *   | { type: 'agent-state', agent: AgentState }
  *   | { type: 'muted', muted: boolean }
  *   | { type: 'transcript', segment: Segment }
@@ -52,6 +53,8 @@ export function reduce(state, event) {
     case 'agent-joined':
       if (state.phase !== 'connecting') return state;
       return { phase: 'in-call', agent: event.agent, muted: false, since: event.at, transcript: state.transcript };
+    case 'agent-timeout':
+      return state.phase === 'connecting' ? { phase: 'error', reason: 'no-agent', transcript: state.transcript } : state;
     case 'agent-state':
       return state.phase === 'in-call' ? { ...state, agent: event.agent } : state;
     case 'muted':

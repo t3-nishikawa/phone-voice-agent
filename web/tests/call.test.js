@@ -59,7 +59,7 @@ test('cancelling while connecting goes back to idle', () => {
 });
 
 test('each failure while live becomes an error with its reason', () => {
-  for (const reason of ['mic-denied', 'mic-unavailable', 'no-agent']) {
+  for (const reason of ['mic-denied', 'mic-unavailable', 'network']) {
     assert.deepEqual(run([{ type: 'call' }, { type: 'fail', reason }]), { phase: 'error', reason, transcript: [] });
   }
   const dropped = run([...inCall, user('もしもし', true), { type: 'fail', reason: 'network' }]);
@@ -68,10 +68,17 @@ test('each failure while live becomes an error with its reason', () => {
   assert.equal(dropped.transcript.length, 1, 'what was said before the drop stays readable');
 });
 
+test('no agent joining in time is an error only while still waiting for one', () => {
+  const waiting = run([{ type: 'call' }, { type: 'room-connected' }]);
+  assert.deepEqual(reduce(waiting, { type: 'agent-timeout' }), { phase: 'error', reason: 'no-agent', transcript: [] });
+  const joined = run(inCall);
+  assert.equal(reduce(joined, { type: 'agent-timeout' }), joined, 'a timer that fires after the agent joined changes nothing');
+});
+
 test('a new call starts from an empty transcript', () => {
   const ended = run([...inCall, user('もしもし', true), { type: 'hang-up', at: 2_000 }]);
   assert.deepEqual(reduce(ended, { type: 'call' }), { phase: 'connecting', step: 'room', transcript: [] });
-  const failed = run([{ type: 'call' }, { type: 'fail', reason: 'no-agent' }]);
+  const failed = run([{ type: 'call' }, { type: 'agent-timeout' }]);
   assert.equal(reduce(failed, { type: 'call' }).phase, 'connecting');
 });
 
