@@ -114,7 +114,7 @@ __FONT_CSS__
     vertical-align: bottom;
   }
   @top-right {
-    content: "PVA-TR-2026-1129-R2";
+    content: "PVA-TR-2026-1129-R3";
     font-family: "TeXLatin", serif;
     font-size: 7.5pt;
     color: #334155;
@@ -453,6 +453,26 @@ table.booktabs tr.total td {
   font-weight: 700;
   color: #7c2d12;
 }
+.err-hi {
+  color: #8b1e24;
+  background: #fef2f2;
+  padding: 0 1.5pt;
+  border-radius: 1.5pt;
+  font-weight: 600;
+}
+.ok-hi {
+  color: #14532d;
+  font-weight: 600;
+}
+.table-wrap-flow {
+  margin: 6pt 0 8.5pt 0;
+}
+table.booktabs.dense td,
+table.booktabs.dense th {
+  font-size: 7.45pt;
+  line-height: 1.38;
+  padding: 3.2pt 4pt;
+}
 .tbl-note {
   font-size: 7.5pt;
   color: #475569;
@@ -536,7 +556,7 @@ __CSS__
 <div class="title-block">
   <div class="title-meta-top">
     <span>TECHNICAL REPORT / 技術構築・性能評価報告書</span>
-    <span>文書番号: PVA-TR-2026-1129-R2</span>
+    <span>文書番号: PVA-TR-2026-1129-R3</span>
     <span>作成日: 2026年11月29日</span>
   </div>
   <div class="doc-title">電話音声エージェント基盤 設計・構築および性能評価報告書</div>
@@ -582,8 +602,9 @@ __CSS__
     <div class="toc-sub">6.2 自動 E2E 合否基準・信頼性およびリソース指標</div>
     <div class="toc-sec">7. 事前検証および最終本番構成の性能・評価結果</div>
     <div class="toc-sub">7.1 事前ローカル検証 (モック基準・モデル選定実験)</div>
-    <div class="toc-sub">7.2 最終本番構成の遅延・性能・ブラウザ・実通話結果</div>
-    <div class="toc-sub">7.3 指標別総合評価スコアカード</div>
+    <div class="toc-sub">7.2 モデル別テスト入力・期待結果および実測出力比較</div>
+    <div class="toc-sub">7.3 最終本番構成の遅延・性能・ブラウザ・実通話結果</div>
+    <div class="toc-sub">7.4 指標別総合評価スコアカード</div>
     <div class="toc-sec">8. 検証過程で判明した技術課題と根本対処</div>
     <div class="toc-sec">9. 運用コスト・現状および残存課題</div>
     <div class="toc-sec">付録 A. ファイル構成および運用コマンドリファレンス</div>
@@ -1319,15 +1340,192 @@ __CSS__
   <div class="tbl-note">注: 採用モデルのライセンスは faster-whisper / Whisper large-v3-turbo / Ollama が MIT、<code>gemma3:4b</code> が Gemma Terms of Use、DeBERTa が CC BY-SA 4.0、小春音アミがあみたろの声素材工房規約 (公開時クレジット表記要)、Style-Bert-VITS2 が AGPL-3.0 である。</div>
 </div>
 
-<h2><span class="secno">7.2</span>最終本番構成の遅延・性能・ブラウザ・実通話結果</h2>
+<h2><span class="secno">7.2</span>モデル別テスト入力・期待結果および実測出力の具体比較</h2>
+<p>
+  前節の定量指標の背後にある具体的な振る舞いの差を明示するため、本節では STT・LLM・TTS 各比較実験および E2E 自動テストにおいて実際に投入した入力文言、期待される結果、および各モデルが出力した生のテキスト・挙動を対比する (生ログ: <code>.local/samples/prototype/{stt_results,llm_results,tts_roundtrip}.json</code>)。
+</p>
+
+<h3>7.2.1 STT 比較テスト (入力音声・期待結果と 4 条件の実測書き起こし)</h3>
+<p>
+  <b>テスト入力および期待される結果:</b> 入力音声は LibriVox「グッド・バイ」(太宰治、第 1 章) を電話回線相当の 8 kHz μ-law へ変換したのち Silero VAD (無音 0.55 秒区切り) で切り出した 39 発話 (196 秒)、およびその中から E2E 試験用に抜粋した 2.96 秒クリップ (正解原文:「紋服の初老の大男は、文士。」) である。期待される結果は、(1) 8 kHz 狭帯域劣化後でも音韻 (かな) と文脈上重要な語句を崩さず書き起こすこと、(2) E2E 発話から判定語「大男」を毎回確実に抽出すること、(3) 無音区間に対して存在しない発話を幻覚生成しないことである。表 10 に E2E クリップおよびモデル間で差が顕著に表れた代表 4 発話の実測出力を示す。
+</p>
+
+<div class="table-wrap-flow">
+  <div class="tbl-cap"><b>表 10:</b> STT モデル別の実測書き起こし出力比較 (8 kHz μ-law 通過後, <code>stt_results.json</code> 生出力)</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:17%;">入力発話と期待語句</th>
+        <th style="width:27%;"><code>kotoba-whisper-v2.0</code><br>(beam=1 / beam=5)</th>
+        <th style="width:27%;"><code>large-v3-turbo</code><br>(beam=1)</th>
+        <th style="width:29%;"><code>large-v3-turbo</code><br>(beam=5, 採用)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>E2E クリップ</b> (2.96 s)<br>正解: 紋服の初老の大男は、文士。<br>期待: 読み保持・「大男」検出</td>
+        <td>[b=1] 文福の首郎の<span class="ok-hi">大男</span>は分子<br>[b=5] 文福の首郎の<span class="ok-hi">大男</span>は分子</td>
+        <td>文福の書楼の<span class="ok-hi">大男</span>は文子</td>
+        <td>門復の書楼の<span class="ok-hi">大男</span>は文子。<br><span style="color:#475569;">(文語難読語は当て字になるが音韻と「大男」は全条件で維持)</span></td>
+      </tr>
+      <tr>
+        <td><b>発話 #03</b><br>期待語:「相合傘 (あいあいがさ)」の読み保持</td>
+        <td>[b=1] その帰り、2人の男が<span class="err-hi">アイアザ</span>で歩いている。<br>[b=5] その帰り、2人の男があいあいがさで歩いている。</td>
+        <td>その帰り、二人の男があいあい傘で歩いている。</td>
+        <td>その帰り、二人の男が<span class="ok-hi">あいあい傘</span>で歩いている。</td>
+      </tr>
+      <tr>
+        <td><b>発話 #11</b><br>期待語:「年貢の納め時」</td>
+        <td>[b=1] お前もそろそろ<span class="err-hi">寝具</span>の納め時じゃねえのかやつれたぜ<br>[b=5] お前もそろそろ<span class="err-hi">寝具</span>の納め時じゃないのかやつれたぜ</td>
+        <td>お前もそろそろ年貢の納め時じゃねえのか?やつれたぜ。</td>
+        <td>お前もそろそろ<span class="ok-hi">年貢</span>の納め時じゃねえのか。やつれたぜ。</td>
+      </tr>
+      <tr>
+        <td><b>発話 #14</b><br>期待語:「露骨」「かねがね敬遠」</td>
+        <td>[b=1/5] この分子ひどく<span class="err-hi">ろ骨</span>で下品な口を聞くので、その講談師の編集者は<span class="err-hi">金金経営</span>していたのだが、</td>
+        <td>この文詩、ひどく露骨で下品な口を聞くので、その講談師の編集者は、かねがね敬遠していたのだが、</td>
+        <td>この文子、ひどく<span class="ok-hi">露骨</span>で下品な口を聞くので、その講談師の編集者は、<span class="ok-hi">かねがね敬遠</span>していたのだが、</td>
+      </tr>
+      <tr>
+        <td><b>発話 #29</b> (長文抜粋)<br>期待語:「細君」「四方八方」「儲けた」</td>
+        <td>[b=5] …<span class="err-hi">サイ君</span>と女児を…<span class="err-hi">抜けなく、地方発砲</span>を飛び歩いて、<span class="err-hi">しこたまも受けた</span>。</td>
+        <td>…細君と女児を…抜け目なく四方八方を飛び歩いて<span class="err-hi">四個玉設けた</span>。</td>
+        <td>…<span class="ok-hi">細君</span>と女児を…<span class="ok-hi">抜け目なく四方八方</span>を飛び歩いて、<span class="ok-hi">しこたまもうけた</span>。</td>
+      </tr>
+      <tr>
+        <td><b>無音入力</b> (試作確認)<br>期待: 空文字</td>
+        <td colspan="3">Whisper 系共通で、無音のみの音声を送ると「<span class="err-hi">ご視聴ありがとうございました</span>」を幻覚出力する現象を確認した。実運用では <code>agent</code> の Silero VAD により有声区間のみを STT へ送ることで回避している。</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="tbl-note">注: <code>kotoba-whisper-v2.0</code> は 8 kHz 狭帯域の文脈補完で「年貢→寝具」「かねがね敬遠→金金経営」「四方八方→地方発砲」のように別義語へ崩れる傾向が見られた一方、<code>large-v3-turbo (beam=5)</code> は beam=1 で生じた「四個玉設けた」等も解消し最小のかな CER (5.4%) を達成した。</div>
+</div>
+
+<h3>7.2.2 LLM 比較テスト (共通文脈・全 6 入力・期待結果と 3 モデルの応答例)</h3>
+<p>
+  <b>テスト入力および期待される結果:</b> <code>agent/session.py</code> と同一のシステムプロンプト「あなたは電話で応対する日本語の音声アシスタントです。短く丁寧に答えてください。」と直前の固定挨拶「お電話ありがとうございます。こちらはテスト用の音声エージェントです。ご用件をお話しください。」を文脈に与えたうえで、電話問い合わせ 6 種 (E2E の STT 書き起こし出力を含む) を各モデル 4 回ずつ (計 24 応答) 試行した。期待される結果は、(1) 電話読み上げに適した 1–2 文 (20–50 字程度) の自然な日本語敬語であること、(2) 他言語・改行・Markdown・穴埋め記号 (<code>[...]</code>) を混ぜないこと、(3) 知らない事実 (天気や料金) を捏造せず簡潔に案内することである。全 6 入力に対する各モデルの代表出力を表 11 に示す。
+</p>
+
+<div class="table-wrap-flow">
+  <div class="tbl-cap"><b>表 11:</b> LLM モデル別の実測応答出力比較 (全 6 入力プロンプト, <code>llm_results.json</code> 生出力)</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:19%;">入力文言と期待方針</th>
+        <th style="width:27%;"><code>qwen2.5:7b</code></th>
+        <th style="width:26%;"><code>gemma3:4b</code> (採用)</th>
+        <th style="width:28%;"><code>qwen3:4b-instruct-2507</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>1.「明日の天気を教えてください。」</b><br>期待: 情報未保有を簡潔に案内し創作・言語混入なし</td>
+        <td>明日の天気は確認できませんでした。ご近所の天気予報をご覧 <span class="err-hi">Becomes</span> ください。<br><span style="color:#475569;">(round 0: 英単語混入。TTS がそのまま発音する)</span></td>
+        <td><span class="err-hi">明日は晴れで、最高気温は25度です。</span><br><span style="color:#475569;">(4 回とも簡潔だが架空の天気を創作する課題を確認)</span></td>
+        <td>明日の天気については、現在の情報では確認できません。お気になさっている地域をお知らせください。その地域の天気を確認いたします。</td>
+      </tr>
+      <tr>
+        <td><b>2.「営業時間は何時から何時までですか。」</b><br>期待: 簡潔な 1–2 文の電話敬語 (改行なし)</td>
+        <td>営業時間は9時から18時までです。何か他のことでもお手伝いできることがありますか？</td>
+        <td><span class="ok-hi">月曜日から金曜日、午前9時から午後5時までとなっております。</span><br><span style="color:#475569;">(29 字、最も自然な電話敬語)</span></td>
+        <td><span class="err-hi">ご質問ありがとうございます。↵</span>営業時間は、午前10時から夜10時までです。<span class="err-hi">↵</span>お時間に合わせてご相談ください。</td>
+      </tr>
+      <tr>
+        <td><b>3.「予約を来週の火曜日に変更したいのですが。」</b><br>期待: 丁寧に確認事項を簡潔に聞き返す</td>
+        <td>了解しました。来週の火曜日の予約に変更しますね。詳細を教えていただけますか？例えば、時間や内容など。</td>
+        <td><span class="ok-hi">かしこまりました。どちらの予約をご変更になりたいでしょうか？</span><br><span style="color:#475569;">(28 字、簡潔かつ丁寧)</span></td>
+        <td>ご希望の日付は来週の火曜日と<span class="err-hi">お聞かせくださいました。↵</span>その予約の変更について、まずはお名前とお電話番号をお聞かせいただけますか？<span class="err-hi">↵</span>…</td>
+      </tr>
+      <tr>
+        <td><b>4.「すみません、ちょっと聞こえづらいです。」</b><br>期待: 簡潔な謝罪と聞き直し</td>
+        <td>わかりました。音量を調整して<span class="err-hi">お話ししいただきましょう</span>。聞き取りやすさを確認しながら対応します。…</td>
+        <td><span class="ok-hi">申し訳ございません。もう一度お話しいただけますでしょうか？</span><br><span style="color:#475569;">(28 字、自然な応対)</span></td>
+        <td>すみません、ご指摘ありがとうございます。少し声が大きくなっていますので、もう一度お聞かせください。<br><span style="color:#475569;">(「聞こえづらい」に対し逆解釈)</span></td>
+      </tr>
+      <tr>
+        <td><b>5.「門復の書楼の大男は文子。」</b><br>期待: 文脈外 STT 出力でも破綻・長文化せず短く応対</td>
+        <td>了解しました。門復の書楼で大男の名前は文子さんですね。何かお手伝いできることがありましたら教えてください。</td>
+        <td><span class="ok-hi">承知いたしました。</span> (9 字) ／ <span class="ok-hi">失礼いたしました。どのようなご用件でしょうか？</span> (23 字)</td>
+        <td><span class="err-hi">ご質問ありがとうございます。</span>しかし、「門復の書楼の大男は文子」という内容は、現実の情報とは異なります。正確な情報をご提供できるよう… (84 字)</td>
+      </tr>
+      <tr>
+        <td><b>6.「料金について詳しく教えてください。」</b><br>期待: 穴埋め・他言語・架空料金を出さず簡潔に案内</td>
+        <td>[1回目] …詳細をご希望<span class="err-hi">的话，请告知，我会尽力提供帮助。您是想了解哪种服务的费用呢？</span><br>[2回目] …詳細な情報をご提供できるよう <span class="err-hi">taraf</span> にします。</td>
+        <td>料金プランの詳細については、ウェブサイトでご確認ください。 <span class="err-hi">[ウェブサイトのURLをここに記載]</span><br><span style="color:#475569;">(24 応答中 2 件で穴埋め残存。他 2 件は穴埋めなし)</span></td>
+        <td><span class="err-hi">ご質問ありがとうございます。↵</span>今のプランでは、<span class="err-hi">月額3,000円で、データ通信は10GBまで無料</span>です。<span class="err-hi">↵</span>それ以上は1GBごとに500円で… (105 字)</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="tbl-note">注: 記号 <code>↵</code> はモデル出力に含まれた改行を示す。<code>qwen2.5:7b</code> は 24 応答中 3 件で英語・中国語・非日本語語 (<code>Becomes</code>, 中国語文, <code>taraf</code>) が混入し、<code>qwen3:4b</code> は毎回定型句・改行・長文 (中央値 77 字) となったため、敬語自然性・応答長 (27.5 字)・言語純度 (混入 0) で最良の <code>gemma3:4b</code> を採用した。</div>
+</div>
+
+<h3>7.2.3 TTS 電話回線通過テスト (入力 8 文・期待結果と 4 音声モデルの再書き起こし比較)</h3>
+<p>
+  <b>テスト入力および期待される結果:</b> <code>agent</code> が発話する挨拶 3 文および典型応答 5 文の計 8 文を各モデルで合成し、電話回線相当 (8 kHz リサンプリング + G.711 μ-law 符号化・復号) を通過させた音声を、採用 STT (<code>large-v3-turbo, beam=5</code>) で再書き起こしした。期待される結果は、電話狭帯域を通しても全 8 文の読み (かな) が原文と一致し (かな CER 0%)、特に「営業時間」「午前 9 時」「午後 5 時」など聞き誤りが致命的となる業務語句が明瞭に伝わることである。全 8 文のうちモデル間で崩れが生じた 4 文の比較結果を表 12 に示す。
+</p>
+
+<div class="table-wrap-flow">
+  <div class="tbl-cap"><b>表 12:</b> TTS 音声モデル別の電話回線 (8 kHz μ-law) 通過後再書き起こし比較 (<code>tts_roundtrip.json</code> 生出力)</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:20%;">入力文 (期待される読み)</th>
+        <th style="width:20%;">SBV2 / <code>koharune-ami</code><br>(採用, かな CER 0.0%)</th>
+        <th style="width:20%;">SBV2 / <code>jvnv-F1-jp</code><br>(かな CER 3.8%)</th>
+        <th style="width:20%;">Kokoro / <code>jf_alpha</code><br>(かな CER 4.4%)</th>
+        <th style="width:20%;">Kokoro / <code>jf_tebukuro</code><br>(かな CER 8.8%)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>#00:</b> お電話ありがとうございます。</td>
+        <td><span class="ok-hi">お電話ありがとうございます。</span></td>
+        <td>お電話<span class="err-hi">と</span>ありがとうございます。</td>
+        <td>お電話ありがとうございます。</td>
+        <td>お電話ありがとうございます。</td>
+      </tr>
+      <tr>
+        <td><b>#02:</b> ご用件をお話しください。</td>
+        <td><span class="ok-hi">ご要件をお話しください。</span><br><span style="color:#475569;">(かな完全一致)</span></td>
+        <td><span class="err-hi">こういう</span>要件をお話し<span class="err-hi">して</span>ください。</td>
+        <td><span class="err-hi">お</span>要件をお話しください。</td>
+        <td><span class="err-hi">お</span>要件をお話しください。</td>
+      </tr>
+      <tr>
+        <td><b>#04:</b> 営業時間は、月曜日から金曜日の午前9時から午後5時までとなっております。</td>
+        <td><span class="ok-hi">営業時間は月曜日から金曜日の午前9時から午後5時までとなっております。</span></td>
+        <td>営業時間は月曜日から金曜日の午前9時から午後5時までとなっております。</td>
+        <td><span class="err-hi">英王</span>時間は、月曜日から金曜日の午前9時から<span class="err-hi">大王子</span>までとなっております。</td>
+        <td><span class="err-hi">AO</span>時間は、月曜日から金曜日の<span class="err-hi">お前</span>9時から<span class="err-hi">大お時</span>までとなっております。</td>
+      </tr>
+      <tr>
+        <td><b>#07:</b> 明日の天気は確認できませんが、最新の天気予報をご確認ください。</td>
+        <td><span class="ok-hi">明日の天気は確認できませんが最新の天気予報をご確認ください</span></td>
+        <td>明日の天気は確認できません<span class="err-hi">だ</span>。最新の天気予報をご確認ください。</td>
+        <td>明日の天気は確認できませんが、最新の天気予報を<span class="err-hi">お</span>確認ください。</td>
+        <td>明日の天気は確認できませんが、最新の<span class="err-hi">定期</span>予報を<span class="err-hi">お</span>確認ください。<span class="err-hi">いい。</span></td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="tbl-note">注: 上表以外の 4 文 (#01「こちらはテスト用の音声エージェントです。」、#03「かしこまりました。」、#05「申し訳ございません。」、#06「もう一度お話しいただけますでしょうか？」) は全 4 音声モデルともかな完全一致であった。Kokoro は高速だが電話帯域で濁音・撥音が劣化し「営業→英王/AO」「午前→お前」「午後5時→大王子/大お時」と業務上致命的な誤聴を招いたのに対し、<code>koharune-ami</code> は全 8 文でかな誤り 0 件であった。</div>
+</div>
+
+<h3>7.2.4 E2E 自動テストにおける対話シナリオと実測挙動</h3>
+<ul>
+  <li><b>モック基準 E2E (<code>compose.local.yml</code>):</b> 入力として 2.96 秒の発話音声 (<code>speech_8k.wav</code>) を流した際、モック STT が固定文「明日の天気を教えてください。」を返し、LLM への要求に同文が引用され、モック LLM が「「明日の天気を教えてください。」とおっしゃいましたね。こちらはモックの応答です。割り込みを確かめられるように、少し長めにお話ししています。」を返却し、モック TTS が 1 文字 0.12 秒の有声波形として返送する一連の連鎖 (<code>STT→LLM→TTS</code>) を 5/5 通話で確認した。</li>
+  <li><b>実モデル電話 E2E (ローカル GPU 10 通話・最終本番 Colab 5 通話):</b> 着信直後の固定挨拶「お電話ありがとうございます。こちらはテスト用の音声エージェントです。ご用件をお話しください。」再生中に <code>speech_8k.wav</code> (正解:「紋服の初老の大男は、文士。」) を送出して割り込み <code>clear</code> を誘発し、さらに通常ターンで同発話を送出する。期待される挙動は STT が期待語「大男」を含めて書き起こし、<code>gemma3:4b</code> が応答して <code>koharune-ami</code> 音声が返ることである。実測では STT が「門復の書楼の大男は文子。」等を出力して全通話で「大男」を検出し、LLM が「承知いたしました。」等の短文応答を返した。なお検証初期に「LLM の応答へ割り込む」旧手順を試した際、<code>gemma3:4b</code> の「かしこまりました。」等の 2 秒未満の返答では割り込み到達前に話し終えてしまい、9 通話中 5 通話が「割り込み時に agent が話していない」で失敗する挙動が観察されたため、長さが一定の挨拶に対して割り込む現行手順へ設計変更した。</li>
+  <li><b>ブラウザ E2E (正常系および <code>wrong-key</code> 異常系):</b> 正常系は 48 kHz 模擬マイクから同一発話音声を送出し、<code>start</code> 受信→挨拶再生 (UI <code>speaking: True</code>)→割り込み <code>clear</code>→応答 (誤 <code>clear</code> 0)→ミュート無音 49 フレーム→ケイデンス 1.001→終話 <code>stop</code> を確認した。異常系 <code>wrong-key</code> では誤った接続キー送信時に期待通り WS <code>1008</code> で拒否され、画面にエラー案内と「もう一度かける」ボタンが表示されたうえで、接続キー入力欄へのフォーカス復帰・<code>aria-invalid="true"</code>・待機 <code>bridge</code> 消費 0 (前後とも 2) となる挙動を確認した。</li>
+</ul>
+
+<h2><span class="secno">7.3</span>最終本番構成の遅延・性能・ブラウザ・実通話結果</h2>
 
 <h3>電話経路 E2E 遅延計測 (<code>ops.py e2e</code>, 5 通話, 予行通話あり)</h3>
 <p>
-  最終本番構成における電話経路 E2E は、Colab VM 上の偽 Twilio クライアントが <code>X-Twilio-Signature</code> を付与して CloudFront (<code>d1pm0nebqi671x.cloudfront.net</code>) へ発信し、東京の <code>pva-relay</code> を経由して同 VM の <code>bridge</code>・<code>livekit-server</code>・<code>agent</code>・<code>gateway</code> へ戻ってくる本番全経路を通過する。LiveKit Room の存否確認と <code>/requests</code> 順序検証は VM 内部 (<code>127.0.0.1</code>) で直接実施した。5 通話すべてが全 5 条件に合格し (消費 <b>0.14 CU</b>)、表 10 および図 9 の遅延特性を得た。
+  最終本番構成における電話経路 E2E は、Colab VM 上の偽 Twilio クライアントが <code>X-Twilio-Signature</code> を付与して CloudFront (<code>d1pm0nebqi671x.cloudfront.net</code>) へ発信し、東京の <code>pva-relay</code> を経由して同 VM の <code>bridge</code>・<code>livekit-server</code>・<code>agent</code>・<code>gateway</code> へ戻ってくる本番全経路を通過する。LiveKit Room の存否確認と <code>/requests</code> 順序検証は VM 内部 (<code>127.0.0.1</code>) で直接実施した。5 通話すべてが全 5 条件に合格し (消費 <b>0.14 CU</b>)、表 13 および図 9 の遅延特性を得た。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 10:</b> 最終本番構成 (AWS relay + Colab T4) の遅延 7 区間内訳とローカル基準との比較</div>
+  <div class="tbl-cap"><b>表 13:</b> 最終本番構成 (AWS relay + Colab T4) の遅延 7 区間内訳とローカル基準との比較</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1428,13 +1626,13 @@ __CSS__
   <li><b>起動性能・計算資源・セキュリティ・単体テスト:</b> Colab VM の起動所要時間は合計 <b>約 411 秒 (約 7 分)</b> (依存導入 170 s / gateway+モデル読込+ウォームアップ 220 s / livekit 2 s / agent 12 s / bridge 予行通話+プール確立 7 s)。稼働時リソースはシステム RAM <b>約 6.5 GB / 13 GB</b>、GPU VRAM <b>約 7.5 GB / 15 GB</b> で安定収容した。<code>check-log</code> による秘密漏洩検査は全 11 件 (アップロード秘密 + VM 生成鍵 SHA-256) 中 <b>0 件</b>。リポジトリ全体の自動単体・契約テストは <b>143 件</b> (Python 123 件: <code>relay</code> 28, <code>bridge</code> 31, <code>agent</code> 15 [契約 7 含む], <code>tools</code> 4, <code>colab/gateway</code> 15, <code>colab/ops</code> 30; JavaScript 20 件: <code>relay/tests/*.test.js</code>) がすべて通過する。</li>
 </ul>
 
-<h2><span class="secno">7.3</span>指標別総合評価スコアカード</h2>
+<h2><span class="secno">7.4</span>指標別総合評価スコアカード</h2>
 <p>
-  第 6 章で定めた評価基準に対する最終本番構成の実測結果と合否判定を表 11 に総括する。
+  第 6 章で定めた評価基準に対する最終本番構成の実測結果と合否判定を表 14 に総括する。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 11:</b> 最終本番構成 (AWS relay + Colab T4 完結) の総合評価スコアカード</div>
+  <div class="tbl-cap"><b>表 14:</b> 最終本番構成 (AWS relay + Colab T4 完結) の総合評価スコアカード</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1518,11 +1716,11 @@ __CSS__
 <!-- ============================ SECTION 8 ============================ -->
 <h1><span class="secno">8.</span>検証過程で判明した技術課題と根本対処</h1>
 <p>
-  事前検証から最終本番構成の完成に至る過程で発見し、根本原因から解消した主要技術課題 8 件を表 12 にまとめる。
+  事前検証から最終本番構成の完成に至る過程で発見し、根本原因から解消した主要技術課題 8 件を表 15 にまとめる。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 12:</b> 検証過程で判明した技術課題と根本原因・恒久対策</div>
+  <div class="tbl-cap"><b>表 15:</b> 検証過程で判明した技術課題と根本原因・恒久対策</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1590,11 +1788,11 @@ __CSS__
 
 <h2><span class="secno">9.1</span>費用構造 (AWS 東京リージョンおよび Google Colab)</h2>
 <p>
-  最終構成における AWS 月額見積 (AWS Price List API 東京リージョン 2026-11-24 版、1 か月 = 730 時間換算) および Colab 消費実績を表 13 に示す。AWS を <code>relay</code> 単体へ集約した結果、24 時間稼働でも月額 $12.49、停止中は EBS 10 GB の $0.96 のみとなった。
+  最終構成における AWS 月額見積 (AWS Price List API 東京リージョン 2026-11-24 版、1 か月 = 730 時間換算) および Colab 消費実績を表 16 に示す。AWS を <code>relay</code> 単体へ集約した結果、24 時間稼働でも月額 $12.49、停止中は EBS 10 GB の $0.96 のみとなった。
 </p>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 13:</b> 最終構成の運用コスト構造 (AWS 東京リージョン + Google Colab T4)</div>
+  <div class="tbl-cap"><b>表 16:</b> 最終構成の運用コスト構造 (AWS 東京リージョン + Google Colab T4)</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1661,7 +1859,7 @@ __CSS__
 <h1><span class="secno">付録 A.</span>ファイル構成および運用コマンドリファレンス</h1>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 14:</b> 最終リポジトリの主要ディレクトリおよびファイル構成</div>
+  <div class="tbl-cap"><b>表 17:</b> 最終リポジトリの主要ディレクトリおよびファイル構成</div>
   <table class="booktabs">
     <thead>
       <tr>
