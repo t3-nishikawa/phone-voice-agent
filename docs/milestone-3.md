@@ -1,5 +1,8 @@
 # マイルストーン 3: AWS 本番構成と Colab の自動起動
 
+> 2026-11-29 に構成を変えた。ngrok をやめ、AWS には relay だけを残して、bridge・LiveKit・agent・モデルを Colab に移した。
+> 今の構成は [milestone-4.md](milestone-4.md)。この文書の「B. AWS」と本番の結果は、変更前の記録として残す。
+
 目的: 電話（Twilio）→ CloudFront → relay（パブリックサブネット）⇔ bridge / LiveKit / agent（プライベートサブネット）→ Colab の実モデル、を
 AWS 東京リージョンで動かす。使うときだけ起動し、終わったら止める。起動と停止は人の手を介さずスクリプト 1 本で済ませる。
 
