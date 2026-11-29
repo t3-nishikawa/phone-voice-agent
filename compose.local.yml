@@ -28,8 +28,14 @@ services:
     command: ["--config", "/etc/livekit.yaml"]
     environment:
       LIVEKIT_KEYS: "devkey: devsecret-for-local-e2e-only-0000"
+      # ホストのブラウザ（web）向けに 127.0.0.1 の ICE 候補を足す。コンテナのアドレスの候補も
+      # 残すので、bridge と agent は今までどおり compose ネットワークの中でつながる。
+      NODE_IP: 127.0.0.1
+      LIVEKIT_RTC_ADVERTISE_INTERNAL_IP: "true"
     ports:
       - "7880:7880"
+      - "127.0.0.1:7881:7881"
+      - "127.0.0.1:7882:7882/udp"
 
   bridge:
     build: ./voice-infra/bridge
