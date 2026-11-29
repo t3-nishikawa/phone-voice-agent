@@ -321,6 +321,9 @@ def main(calls: int) -> bool:
         hold(deadline)
         return True
     passed = timed("e2e", run_e2e, calls, keys, uploaded["TWILIO_AUTH_TOKEN"], relay_url)
+    if not passed:  # the VM and its logs are gone once this exec ends
+        for name in ("agent", "bridge"):
+            say(f"last lines of {name}.log:\n{log_tail(name)}")
     check_alive()
     say(resources())
     return passed
