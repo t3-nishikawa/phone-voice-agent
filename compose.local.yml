@@ -1,6 +1,7 @@
-# ローカル E2E: relay / livekit-server / bridge / agent / mock_models を 1 つの compose ネットワークで動かす。
+# ローカル E2E: relay / livekit-server / bridge / agent / mock_models / web を 1 つの compose ネットワークで動かす。
 #   docker compose -f compose.local.yml up -d --build
 #   cd tools && uv run python -I fetch_speech.py && uv run python e2e.py
+# ブラウザから話すときは http://localhost:8000 を開く。
 # 値はすべてローカル専用の開発用。
 name: phone-voice-agent-local
 
@@ -64,3 +65,13 @@ services:
       MODELS_API_KEY: dev-models-key
     ports:
       - "8090:8000"
+
+  web:
+    build: ./web
+    environment:
+      <<: [*livekit-credentials, *agent-name]
+      # ブラウザが接続する URL（コンテナの中からの ws://livekit:7880 ではない）
+      LIVEKIT_PUBLIC_URL: ws://localhost:7880
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on: [livekit]

@@ -1,0 +1,26 @@
+[project]
+name = "web"
+version = "0.1.0"
+description = "Browser page for talking to the voice agent, and the token route that dispatches it"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi==0.162.7",
+  "livekit-api==1.2.3",
+  "uvicorn==0.54.0",
+]
+
+[dependency-groups]
+dev = [
+  "httpx2==2.16.2",
+  "playwright==1.65.2",
+  "pytest==9.2.0",
+  "pytest-timeout==2.4.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+timeout = 30
