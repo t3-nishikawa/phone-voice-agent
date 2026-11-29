@@ -1,5 +1,0 @@
-.venv
-tests
-e2e.py
-**/__pycache__
-.pytest_cache
