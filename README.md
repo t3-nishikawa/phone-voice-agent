@@ -10,17 +10,18 @@ Twilio ─(Media Streams)─ CloudFront ─ relay ─(WS 待機プール)─ bri
 ```
 
 本番では AWS に置くのは relay（と前段の CloudFront）だけ。bridge は Colab から `wss://<CloudFront>/bridge` に外向きの待機接続を張る。
-外部の SaaS（ngrok など）は使わない。
+外部の SaaS（ngrok など）は使わない。ブラウザからの通話も、電話と同じ Media Streams のメッセージで relay に入り、同じ待機プールの
+bridge につながる（[ブラウザから話す](#ブラウザから話す)）。
 
 | ディレクトリ | 中身 |
 | --- | --- |
-| `relay/` | Twilio と bridge の WebSocket を中継する FastAPI（本番は CloudFront の背後） |
+| `relay/` | Twilio・ブラウザと bridge の WebSocket を中継する FastAPI と、ブラウザの通話ページ `app/static/`（本番は CloudFront の背後） |
 | `voice-infra/bridge/` | relay と LiveKit をつなぐ。μ-law 変換、送出ペース制御、割り込み時の `clear` |
 | `voice-infra/agent/` | LiveKit Agents のワーカー（日本語、明示ディスパッチ） |
 | `voice-infra/livekit.yaml` | livekit-server の設定（ローカルの compose と Colab で共通） |
 | `tools/mock_models/` | OpenAI 互換のモック STT / LLM / TTS（リクエストを JSON Lines で記録） |
 | `tools/` | 偽 Twilio クライアント、発話サンプル取得、VAD 確認、E2E |
-| `web/` | ブラウザのマイクで agent と話すページと、LiveKit のトークンを発行する FastAPI（ローカル用） |
+| `tools/browser_e2e/` | ブラウザの E2E（Playwright の Chromium が relay の通話ページから発信する） |
 | `colab/gateway/` | 実モデルの OpenAI 互換 gateway（faster-whisper、Ollama、Style-Bert-VITS2）と、起動スクリプト `start.py` |
 | `colab/ops/` | Colab の T4 に gateway・livekit-server・agent・bridge を立てる `up` / `down` / `status` と、本番の経路を通す E2E |
 | `infra/` | AWS（relay と CloudFront）の Terraform と、起動・停止・デプロイのスクリプト |
@@ -33,13 +34,12 @@ Twilio ─(Media Streams)─ CloudFront ─ relay ─(WS 待機プール)─ bri
 ## 単体テスト
 
 ```sh
-(cd relay && uv run pytest)               # 割り当て・タイムアウト・待機中の切断・署名・オリジン検証
+(cd relay && uv run pytest)               # 割り当て・タイムアウト・待機中の切断・署名・オリジン検証・ブラウザの接続キーと start
 (cd voice-infra/bridge && uv run pytest)  # μ-law（audioop と一致）、TwilioEvent、通話の状態遷移、送出ペース
 (cd voice-infra/agent && uv run python -m livekit.agents download-files && uv run pytest)  # 実プラグイン × モック
 (cd tools && uv run pytest)               # 偽 Twilio ⇔ 実 relay ⇔ 実 bridge（LiveKit の代わりにエコー）
 (cd colab/gateway && uv run pytest)       # gateway の HTTP 契約（偽のモデルと偽の Ollama、GPU 不要）
-(cd web && uv run pytest)                 # トークンのクレーム（ルーム、identity、agent のディスパッチ、有効期限）とヘッダー
-node --test web/tests/                    # ブラウザの通話の状態機械（Node 20 以上）
+node --test relay/tests/*.test.js         # 通話ページの状態機械、μ-law、リサンプル、ジッタバッファ（Node 20 以上）
 ```
 
 agent の契約テストのうち `tests/test_gateway_contract.py` は、`MODELS_BASE_URL` を設定したときだけ、動いている gateway に対して走る（手順は次の節）。
@@ -60,36 +60,48 @@ uv run python e2e.py               # 5 つの合否条件と、発話終了 → 
 
 ## ブラウザから話す
 
-電話を使わずに、ブラウザのマイクで agent と話せる。`compose.local.yml` の `web` が、ページと `POST /api/token` を
-http://localhost:8000 で出す（localhost にだけ公開）。トークンは通話ごとに新しいルームを作り、agent のディスパッチを
-載せる。API シークレットはブラウザに渡らない。
+電話を使わずに、ブラウザのマイクで agent と話せる。ページは relay が `/browser/` で出す。ブラウザはもう 1 台の電話として、
+Twilio と同じ Media Streams のメッセージ（8 kHz の μ-law、20 ms ごとに 160 バイト）を `/browser/ws` に送る。relay はそれを
+`/twilio` と同じように待機中の bridge につなぐので、bridge と agent は電話と同じに扱う。音質も電話と同じ。
+
+- 接続キーは relay の `BROWSER_KEY`。ブラウザは WebSocket の最初のメッセージ（`{"event": "auth", "key": "..."}`）で送り、
+  relay は bridge を割り当てる前に確かめる。URL とヘッダーには載せないので、アクセスログに残らない。`BROWSER_KEY` のない relay は、
+  ブラウザの通話をすべて断る。ページはキーを、つながったあとにだけ、そのタブの sessionStorage に覚える。
+- 通話の `start`（`callSid` と `streamSid`）は relay が作る。bridge は `callSid` から agent のルーム名を決めるので、ブラウザには
+  決めさせない。ブラウザから bridge に渡すのは `media` と `stop` だけ。
+- 書き起こしと、agent が聞いている・考えているといった状態は出ない（LiveKit の側にしかない）。ページが出すのは、接続中、通話中、
+  agent の声が流れていること（再生している音の大きさで判断）、ミュート、終話、エラー。
+- スピーカーで鳴らすと、agent の声がマイクに回り込んで割り込みと判定されることがある（エコーキャンセルはブラウザ任せ）。ヘッドホンを使う。
+
+ローカルでは、compose を起動して http://localhost:8080/browser/ を開き、接続キー `dev-browser-key` を入れて
+「通話を始める」を押し、マイクを許可する。モックの STT は何を話しても「明日の天気を教えてください。」を返す。
+`compose.models.yml` を重ねた構成でも、同じページで実モデルと話せる。
 
 ```sh
 docker compose -f compose.local.yml up -d --build --wait
 ```
 
-http://localhost:8000 を開いて「通話を始める」を押し、マイクを許可する。モックの STT は何を話しても
-「明日の天気を教えてください。」を返す。`compose.models.yml` を重ねた構成でも、同じページで実モデルと話せる。
+本番では `https://<CloudFront のドメイン>/browser/` を開き、`secrets.env` の `BROWSER_KEY` を入れる。キーは
+`infra/ops/stack.sh secrets` が生成して SSM に入れ、relay は次の `up` で読む。つながるのは Colab の VM が serving のあいだだけで、
+止まっていると「エージェントが出られません」になる。
 
-ブラウザの E2E は、Playwright の headless Chromium に発話サンプル（`tools/.data/`）をマイクとして渡す。
+ブラウザの E2E は、Playwright の headless Chromium に発話サンプル（`tools/.data/`）をマイクとして渡し、ページの WebSocket を流れる
+Media Streams のメッセージで判定する。
 
 ```sh
-cd web
+cd tools/browser_e2e
 uv run playwright install chromium
-uv run python e2e.py --screenshots /tmp/web-shots   # in-call、listening → thinking → speaking、書き起こし、ミュート、終話でルームが消える
-uv run python e2e.py --expect-error mic-denied      # マイクをブロックしたときの表示
-docker compose -f ../compose.local.yml stop agent   # エージェントが来ないときの表示（15 秒待つ）
-uv run python e2e.py --expect-error no-agent
-docker compose -f ../compose.local.yml start agent
+uv run python e2e.py --screenshots /tmp/browser-shots   # 挨拶、割り込みの clear、返答、ミュート、20 ms ごとの 160 バイト、終話で待機プールが 2 に戻る
+uv run python e2e.py --expect-error wrong-key           # 違うキー（bridge を使わずに断られる）
+uv run python e2e.py --expect-error mic-denied          # マイクをブロックしたときの表示
+docker compose -f ../../compose.local.yml stop bridge   # 待機中の bridge がないときの表示（5 秒待つ）
+uv run python e2e.py --expect-error no-bridge
+docker compose -f ../../compose.local.yml start bridge
 ```
 
-ホストのブラウザが LiveKit に届くように、ローカルの livekit は 127.0.0.1 の ICE 候補も出す（`NODE_IP` と
-`LIVEKIT_RTC_ADVERTISE_INTERNAL_IP`）。コンテナのアドレスの候補も残るので、bridge と agent は今までどおりつながる。
+本番に向けるときは `--url https://<CloudFront のドメイン>/browser/` を付け、環境変数 `BROWSER_KEY` にキーを入れる。
 
 実モデルと話すときは、`compose.models.yml` を `--profile gpu` で重ねる（次の節）。
-
-本番の LiveKit（Colab の VM の中）にはブラウザからつながない。VM の外から届くのは bridge が張る外向きの WebSocket だけで、
-WebRTC のメディアを運ぶ経路がない。
 
 ## 実モデルをローカルの GPU で動かす
 
@@ -145,6 +157,7 @@ bridge は起動時に relay の待機プールへ入るので、relay が止ま
 
 ```sh
 BRIDGE_TOKEN=<relay と bridge が共有する鍵。なければ stack.sh secrets が生成して追記する>
+BROWSER_KEY=<ブラウザの通話ページに入れる接続キー。なければ stack.sh secrets が生成して追記する>
 TWILIO_AUTH_TOKEN=<Twilio の Auth Token。relay の署名検証と、ops.py e2e の偽 Twilio の署名に使う>
 ```
 

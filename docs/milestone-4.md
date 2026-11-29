@@ -98,7 +98,10 @@ agent ↔ gateway の 3 往復が VM の中で済むようになり、ngrok の�
 
 ## 未確認・残り
 
-- ブラウザーから本番の LiveKit にはつながらない（VM の外から届く経路は bridge の外向き WebSocket だけ）。ブラウザー版は
-  ローカルの compose（モックかローカル GPU）で使う。
+- ブラウザーは本番の LiveKit にはつながらない（VM の外から届く経路は bridge の外向き WebSocket だけ）。代わりにブラウザーを
+  もう 1 台の電話にした。relay の `/browser/` のページが、Twilio と同じ Media Streams を `/browser/ws` に送り、relay が電話と同じく
+  待機中の bridge につなぐ（接続キー `BROWSER_KEY`）。ローカルの compose ではブラウザーの E2E（挨拶、割り込み、返答、終話、
+  キー違い、bridge なし、マイク拒否）が通る。本番（CloudFront 越しの wss、Colab の実モデル、実際のマイクとスピーカーの
+  エコー）ではまだ試していない。
 - relay の `/healthz` の `idle_bridges` は、どの VM の bridge かを区別しない。ops は VM を 1 台しか動かさないので、それで足りる。
   `down` は relay から bridge が消えるまで待ち、止めた VM の bridge を次の `up` が自分のものと取り違えないようにする。
