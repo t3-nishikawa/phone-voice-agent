@@ -19,7 +19,6 @@ import soxr
 TTS_SAMPLE_RATE = 24000  # gateway.app.TTS_SAMPLE_RATE
 # Hugging Face revisions measured in docs/model-bench-g4.md.
 REVISIONS = {
-    "third-intelligence/Haas-ja-v1.0": "660728d39019e5e065046154beca44ac9a66a540",
     "Qwen/Qwen3-ASR-1.7B-hf": "bcd2b5b7f32b480ab5790554cfa8347f246a14f3",
     "Aratako/Irodori-TTS-v4.1-Small-MF": "ccc78f5d480b6e51b69b2d5042a14c4da04fea6e",
 }
@@ -45,25 +44,10 @@ def to_int16_24k(audio: np.ndarray, rate: int) -> np.ndarray:
 
 
 def half_dtype():
-    """bfloat16 where the GPU computes it natively (Ampere and later), else float16 (T4)."""
+    """bfloat16 where the GPU computes it natively (Ampere and later), else float16 (T4), as start.py."""
     import torch
 
     return torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-
-
-class HaasSTT:
-    """Haas-ja-v1.0: NeMo FastConformer-TDT, Japanese only. The card's numbers are bfloat16."""
-
-    def __init__(self, model_id: str) -> None:
-        import haas_asr
-        from huggingface_hub import snapshot_download
-
-        self.model_id = model_id
-        snapshot = Path(snapshot_download(model_id, revision=REVISIONS.get(model_id), allow_patterns=["*.nemo"]))
-        self._model = haas_asr.load_model(next(snapshot.glob("*.nemo")), dtype=half_dtype())
-
-    def transcribe(self, wav: bytes, language: str | None, prompt: str | None) -> str:
-        return self._model.transcribe([pcm16k(wav)], verbose=False)[0].text
 
 
 class QwenASR:

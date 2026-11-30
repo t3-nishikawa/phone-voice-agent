@@ -214,8 +214,6 @@ def utterances(speech: Path) -> list[np.ndarray]:
 
 
 def load_stt(model_id: str):
-    if "Haas" in model_id:
-        return engines.HaasSTT(model_id)
     if "Qwen3-ASR" in model_id:
         return engines.QwenASR(model_id)
     return start.load_stt(model_id, start_cache)
