@@ -1,0 +1,70 @@
+[project]
+name = "model-bench"
+version = "0.1.0"
+description = "Measure STT, LLM and TTS candidates on a Colab GPU or a local one, with the milestone 2 method"
+requires-python = ">=3.12,<3.13"
+# The gateway's pins (colab/gateway/pyproject.toml), so the bench times the versions that ship,
+# plus the candidate engines and the scoring.
+dependencies = [
+  "av==18.1.1",
+  "fastapi==0.162.7",
+  "faster-whisper==1.2.1",
+  "haas-asr @ git+https://github.com/third-intelligence/Haas-ASR.git@acc614f68769dcbfae9dba96b48439c4a66295af",
+  "httpx==0.29.0",
+  "huggingface-hub==2.5.0",
+  "numpy==2.5.5",
+  "pyopenjtalk-plus==0.4.1.post10",
+  "rapidfuzz==3.14.3",
+  "soxr==1.1.0",
+  "style-bert-vits2==2.5.0",
+  "supertonic==1.3.1",
+  "torch==2.14.1",
+  "transformers==5.24.1",
+  "uvicorn==0.54.0",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+default-groups = ["dev", "cu126"]
+conflicts = [[{ group = "cu126" }, { group = "cu130" }]]
+override-dependencies = [
+  # replaces style-bert-vits2's pyopenjtalk-dict (numpy 1 ABI, needs pkg_resources), as in the gateway
+  "pyopenjtalk-dict; sys_platform == 'never'",
+  # Haas-ASR's own overrides: NeMo 2.7.3 pins transformers 4.57, Haas runs on 5
+  "fsspec[http]>=2026.6.0",
+  "hydra-core>=1.3.8",
+  "packaging>=26.3",
+  "transformers>=5.10.0",
+]
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cu126", group = "cu126" },
+  { index = "pytorch-cu130", group = "cu130" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[dependency-groups]
+dev = [
+  "pytest==9.2.0",
+]
+# torch's CUDA build, by GPU: cu126 (the default) for the T4, as the gateway; cu130 for Blackwell
+# (the G4), which the cu126 wheels have no kernels for:
+#     uv sync --no-default-groups --group cu130
+# ctranslate2 4.9 needs CUDA 12's cuBLAS, which the cu130 build does not bring.
+cu126 = ["torch==2.14.1"]
+cu130 = ["torch==2.14.1", "nvidia-cublas-cu12==12.9.1.4"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
