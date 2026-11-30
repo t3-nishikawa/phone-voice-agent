@@ -202,11 +202,16 @@ uv run python ops.py up       # T4 を確保して全部を起動し、relay の
 uv run python ops.py status   # absent / creating / provisioning / serving / stopping / stranded
 uv run python ops.py down     # VM を止め、relay から bridge が消えるまで待つ
 uv run python ops.py e2e      # 起動 → 本番の経路で 5 通話の E2E → 停止
+uv run python ops.py bench --gpu G4 --out g4.jsonl   # 専用の VM でモデルの bench を走らせ、計測値を持ち帰り、VM を止める
 uv run pytest
 ```
 
+- `up`、`e2e` は `--gpu`（既定 T4）で GPU を選ぶ。G4 では cu130 版の torch を入れる。モデルは環境変数
+  `STT_MODEL`、`LLM_MODEL`、`TTS_REPO`、`TTS_MODEL`、`TTS_VOICE` で選べ、VM の gateway と agent に渡る。
+  候補と計測値は [docs/model-bench-g4.md](docs/model-bench-g4.md)。
+
 - relay の URL は `infra/terraform/terraform.tfstate` の出力 `public_url` から読む。
-- `up` は holder（バックグラウンドのプロセス）を起動する。holder は `colab new -s voice-models --gpu T4` で VM を作り、
+- `up` は holder（バックグラウンドのプロセス）を起動する。holder は `colab new -s voice-models --gpu <GPU>` で VM を作り、
   `git archive HEAD`（colab/gateway、voice-infra、tools）と秘密の env ファイルをアップロードし、`colab exec` で
   `remote_serve.py` を動かし続ける。Colab はカーネルが動いている間だけ VM を残す。ログは `~/.local/state/phone-voice-agent/colab-ops/holder.log`。
 - `remote_serve.py` は VM の上で、gateway（`/healthz`）→ livekit-server（:7880）→ agent（:8081 が 200）→ bridge
