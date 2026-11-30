@@ -9,10 +9,10 @@
 
 ## 結論
 
-（G4 の計測を待っている。下は T4 と 3060 の実測からの暫定）
-
 - **T4 のままでも、モデルを替える価値がある。** STT を Haas-ja-v1.0 に、LLM を gemma4:e4b にすると、STT は 1 発話 0.347 秒から 0.186 秒に縮み、CER は 16.1% から 5.9% に下がる。LLM は最初の文が約 0.09 秒遅くなるが、天気を作らず、聞き取れない発話を聞き返し、穴埋めを残さない。TTS は Style-Bert-VITS2 のまま。合計の VRAM は約 7.9 GB で T4 に収まる（推定）。
-- **G4 は今日は確保できなかった。** 2026-11-30 の試行は、すべて `503 Service Unavailable` で、CU はかかっていない。G4 の仕様、CU/時、G4 での速さはどれも未計測。
+- **G4 に移る価値は、今の材料では見えない。** 推奨する 2 つの組み合わせは、どちらも T4 に収まる（約 7.9 GB と約 11.4 GB、推定）。G4 でしか載らない大きな LLM（gemma4:26b-a4b、gemma4:31b、qwen3.6:35b-a3b）は、3060 で応答の中身を読んだ限り、電話応対として e4b より良いとは言えない。G4 の CU/時は T4 の約 7 倍（第三者の値、未計測）。G4 で各モデルがどれだけ速くなるかは測れていないので、利用者の E2E で T4 の遅れが許せないとわかったときに、G4 を測り直す。
+- **G4 は今日は確保できなかった。** 2026-11-30 の 13:00〜17:11 に 16 回試し、すべて `503 Service Unavailable` で、CU はかかっていない。G4 の仕様、CU/時、G4 での速さはどれも未計測。
+- 使った CU は 1.30（T4 の bench 2 回。残高 593.37 → 592.07）。上限の 40 を大きく下回る。
 
 ## G4 ランタイム
 
@@ -22,7 +22,16 @@
 | CU/時 | 8.71（T4 は 1.19） | 同じブログ、2026-03-10 時点。**未計測**。この T4 は `colab usage` で 1.24 だった |
 | compute capability | 12.0（sm_120） | Blackwell の仕様。cu126 版の torch（sm_90 まで、PTX なし）では動かないので、G4 では cu130 版を入れる |
 
-G4 の確保は `ops.py bench --gpu G4` で、2026-11-30 の 14:43 から 5 分おきに試した（試行の記録は「未検証」の節）。T4 も 14:50〜15:00 の 2 回は 503 で、15:05 に確保できた。
+G4 を確保しようとした記録（2026-11-30、JST）。503 は 1 回あたり約 3 分で返り、CU はかからない。
+
+| 時刻 | 方法 | 結果 |
+|---|---|---|
+| 13:00〜13:20 ごろ（3 回） | `colab new --gpu G4`（仕様を調べるプローブ） | 3 回とも 503 |
+| 14:43、14:56 | `ops.py bench --gpu G4`（5 分おきに繰り返すスクリプト） | 503 |
+| 14:51、15:05〜15:40（9 回） | 同上 | T4 の bench が動いていたので、始めずに終わった |
+| 15:45〜17:08（11 回、約 8 分おき） | 同上 | 11 回とも 503 |
+
+T4 も 14:50〜15:00 の 2 回は 503 で、15:05 に確保できた。最後の試行のあとの `colab sessions` は空（17:11）。
 
 ## 候補の調査
 
@@ -85,20 +94,20 @@ Ollama の Q4_K_M。日本語の指標は [Swallow LLM Leaderboard](https://swal
 
 ```sh
 cd colab/ops
-uv run python ops.py bench --gpu G4 --out g4.jsonl --max-cu 30 -- --llm gemma3:4b,gemma4:e4b,gemma4:12b,gemma4:26b-a4b,gemma4:31b,qwen3.6:35b-a3b
+uv run python ops.py bench --gpu G4 --out g4.jsonl --max-cu 30 --ttl-minutes 240 -- --llm gemma3:4b,gemma4:e4b,gemma4:12b,gemma4:26b-a4b,gemma4:31b,qwen3.6:35b-a3b
 uv run python ops.py bench --gpu T4 --out t4.jsonl            # 引数なしは 3 つの節すべてと既定の候補
 cd ../bench && uv run python summarize.py ../ops/g4.jsonl ../ops/t4.jsonl   # 表にする
 ```
 
 - `ops.py bench` は、専用の VM（`pva-bench`）を作り、`colab/gateway`、`colab/bench`、`tools/fetch_speech.py` を送り、Ollama（0.40.17）、uv、bench の venv、Irodori-TTS-Server（コミット固定）を入れてから bench を走らせる。torch は T4 では cu126 版、G4 では cu130 版（Blackwell の sm_120 を含む）を入れる（`ops.py` の `TORCH_GROUP`）。
 - 計測値は 1 件ずつ JSON の行として exec の出力に流れ、ローカルの `--out` に追記される。VM は、成功しても失敗しても `finally` で止め、`colab sessions` が空になるまで待ってから、使った CU を表示する。VM 自身も TTL で止まる。`--max-cu` は、VM の CU/時から TTL を縮める。
-- モデルは gateway と同じコードで読み込む（`colab/gateway/start.py` と `gateway/engines.py`）。gateway にまだない候補（Qwen3-ASR、Irodori-TTS、Supertonic）は `colab/bench/engines.py` が同じ 2 つの型（STT と TTS）で包む。
+- モデルは gateway と同じコードで読み込む（`colab/gateway/start.py` と `gateway/engines.py`）。Haas と Irodori-TTS は今回 gateway に入れた。gateway に入れなかった候補（Qwen3-ASR、Supertonic）は `colab/bench/engines.py` が同じ 2 つの型（STT と TTS）で包む。
 
 ### STT
 
 milestone 2 と同じ。LibriVox「グッド・バイ」第 1 章を 8kHz μ-law に通し、silero VAD（無音 0.55 秒で区切り、前後に 0.3 秒の余白）で 45 発話に切り、口上を除く 39 発話（197.2 秒）を 1 発話ずつ書き起こす。CER は句読点と空白を除いた文字誤り率、かな CER は両方を pyopenjtalk で読みがなにしてから比べたもの。
 
-- 再現の確認: 基準の large-v3-turbo は、T4 で CER 16.1%、かな CER 5.4% で、milestone 2 の値と一致した。
+- 再現の確認: 基準の large-v3-turbo は、T4 の 1 回目の実行（gateway の音声の読み込みを替える前）で CER 16.1%、かな CER 5.4% で、milestone 2 の値と一致した。替えた後は 16.1% と 5.7%（「見つかった問題」の 1）。
 - 3 つのモデルを読み込んだまま、最初の 3 発話を計測せずに通してから、1 巡（39 発話）ずつ順番に 3 巡回す。
 - **最初の巡が電話に近い。** 2 巡目以降は同じ長さの発話を繰り返すので、入力の長さごとに準備が要るモデルは、2 巡目から速く見える（下の「見つかった問題」の 2）。通話では毎回長さが違う。
 
@@ -197,15 +206,17 @@ WSL2 上の RTX 3060 12GB（bfloat16 が使える）、16 vCPU。G4 が使えな
 | gemma4:e4b | 「天気予報を提供することはできません」と断る | 「もう少し詳しくお伺いできますでしょうか？」と聞き返す | 予約の変更で名前と予約内容を尋ねる。料金は何の料金かを尋ねる |
 | gemma4:12b | 断る（長い） | 「正しく聞き取れませんでした。もう一度…」と聞き返す | 「電波の状態が悪いため」と原因を作る。「確認いたしますので、少々お待ちください」とできない作業を約束する |
 | gemma4:26b-a4b（3060、CPU 併用、内容だけ） | 断る | 聞き返す | 12b と同じく「少々お待ちいただけますでしょうか」と約束し、「主に3つのプランをご用意」と作る。改行が入る |
+| gemma4:31b（同上） | 「お住まいの地域を教えて」と、答えられるかのように聞き返す | 聞き返す（「聞き取りませんでした」と語の誤りが 1 回） | 予約を「変更させていただきます。少々お待ちください」と、できない変更を引き受ける |
+| qwen3.6:35b-a3b（同上） | 地域を尋ねる | 「『門復の書楼』という作品」と書き起こしをそのまま解釈する。「記録させていただきます」と答える回もある | 「平熱は月曜日から金曜日」（平日の誤り）。Markdown と改行が入る。日本語の電話応対は Gemma 4 より不自然 |
 
 どのモデルも営業時間（システムプロンプトにない）は作る。これはプロンプトの問題で、milestone 2 と同じく agent のプロンプトは変えていない。
 
 ## 計測で見つかった問題と修正
 
-1. **faster-whisper の音声の読み込みが、gateway の STT を約 0.1〜0.3 秒遅くしていた（修正済み）。** gateway は agent の WAV を `decode_audio` に渡していたが、`decode_audio` は呼ばれるたびに `gc.collect()` を走らせる。その時間はプロセスの Python オブジェクトの数に比例する。turbo だけのプロセスでは 6 ms、turbo と Style-Bert-VITS2 を持つ gateway では約 73 ms、NeMo を import したプロセスでは 118〜160 ms だった（3060 で実測）。milestone 2 で gateway の STT（0.39〜0.41 秒）が試作（0.316 秒）より遅かった差は、これで説明できる。gateway は WAV を自分で 16kHz の float32 にしてから渡すようにした（`gateway/engines.py` の `pcm16k`）。3060 の turbo は 1 発話 0.585 秒から 0.295 秒になった（bench の中、NeMo を import したプロセス）。リサンプラーが PyAV から soxr に変わったので、CER が 16.1% から 16.0%、かな CER が 5.4% から 5.6% に動いた。
+1. **faster-whisper の音声の読み込みが、STT を遅くしていた（修正済み）。** gateway は agent の WAV を `decode_audio` に渡していたが、`decode_audio` は呼ばれるたびに `gc.collect()` を走らせる。その時間はプロセスの Python オブジェクトの数に比例する。turbo だけのプロセスでは 6 ms、turbo と Style-Bert-VITS2 を持つ gateway では約 73 ms、NeMo を import したプロセスでは 118〜160 ms だった（3060 で実測）。milestone 2 で gateway の STT（0.39〜0.41 秒）が試作（0.316 秒）より遅かった差は、これで説明できる。gateway は WAV を自分で 16kHz の float32 にしてから渡すようにした（`gateway/engines.py` の `pcm16k`）。bench の中（NeMo を import したプロセス）の turbo は、3060 で 1 発話 0.585 秒から 0.295 秒、T4 で 0.908 秒から 0.347 秒になった。NeMo のない gateway での効果は、3060 で約 0.07 秒（実測した gc の時間）、T4 ではそれより大きい（CPU が遅いため、推定）。リサンプラーが PyAV から soxr に変わったので、CER が 16.1% から 16.0%、かな CER が 5.4% から 5.6% に動いた。
 2. **Haas は float16（T4）で、初めての長さの発話ごとに 0.3〜1 秒余計にかかっていた（修正済み）。** cuDNN が float16 の畳み込みで、入力の長さごとに実行計画を作るため。T4 の 1 巡目（初めての長さ）は中央値 0.984 秒、同じ発話を繰り返した 2・3 巡目は 0.073 秒と 0.080 秒だった。3060 で float16 にすると同じことが起き（初めての長さで 0.16〜0.60 秒）、cuDNN を切ると消えた（0.022〜0.041 秒）。bfloat16 では起きない。gateway は Haas の呼び出しの間だけ cuDNN を切る。
 3. **Haas は、ほかのモデルが GPU のメモリを解放したあと、不正なメモリアクセスでプロセスごと落ちることがあった（修正済み）。** NeMo の TDT デコーダーは既定で、デコードのループ全体を CUDA グラフにして再生する。そのグラフが、グラフの外で確保されたメモリを指している。3060 で、Haas を読み込んでから GPU のメモリを確保して解放し（`torch.cuda.empty_cache()`）、次に書き起こすと、毎回 `illegal memory access` で落ちた（2 回中 2 回）。bench でも、Haas のあとに Qwen3-ASR を読み込んだ回で 1 度落ちた。CUDA グラフを切ると、同じ操作を 3 巡しても書き起こしは変わらず、落ちない。gateway は CUDA グラフを切る。グラフが指す先がほかのテンソルに再利用されれば、落ちずにそのテンソルを書き換えることもありうる（推定）ので、速さより優先した。2 と 3 の修正で、3060 の bench の Haas は 1 発話の中央値 0.028 秒から 0.060 秒、p90 は 0.037 秒から 0.125 秒になった。精度は変わらない。
-4. **新しい T4 の VM で、bench の Style-Bert-VITS2 が読み込みに失敗した（対策済み、原因は未確定）。** `Unexpected phone: deNwa`。カタカナを音素に分ける関数が、音素の間の空白を失っていた。ローカルでも 1 度起き、そのときは venv を作り直すと消えた。キャッシュされたバイトコードを使わずに読み込むと正しく動いたので、バイトコードを疑っている。Colab で venv を作るときに、Dockerfile（`UV_COMPILE_BYTECODE=1`）と同じくバイトコードを先に作るようにした（`uv sync --compile-bytecode`）。gateway の Docker イメージはもともとこうしている。
+4. **新しい T4 の VM で、bench の Style-Bert-VITS2 が読み込みに失敗した（対策済み、原因は未確定）。** `Unexpected phone: deNwa`。カタカナを音素に分ける関数が、音素の間の空白を失っていた。ローカルでも 1 度起き、そのときは venv を作り直すと消えた。キャッシュされたバイトコードを使わずに読み込むと正しく動いたので、バイトコードを疑っている。Colab で venv を作るときに、Dockerfile（`UV_COMPILE_BYTECODE=1`）と同じくバイトコードを先に作るようにした（`uv sync --compile-bytecode`）。gateway の Docker イメージはもともとこうしている。その後の新しい T4 の VM（2 回目の実行）では読み込めた（1 回だけの確認）。
 
 ## ライセンス
 
@@ -248,7 +259,7 @@ milestone 2 の表に加わるもの。用途は同じく、電話応対エー�
 - 1 は、速さを保ったまま、書き起こしの誤りと LLM の困る応答を大きく減らす。T4 で動く。
 - 2 は、合成の新しい世代の声。明瞭さ（かな CER 3.8%、短い 1 文の誤り）と速さでは Style-Bert-VITS2 に劣る。自然さは数値にしていないので、電話で聴いて決める。
 - gemma4:12b は、応答の中身が e4b より良いとは言えず（原因を作る、できない作業を約束する）、最初の文が 0.35 秒遅く、VRAM が 2 倍なので推奨しない。
-- G4 でしか載らない LLM（gemma4:26b-a4b、gemma4:31b、qwen3.6:35b-a3b）は、G4 の計測を待つ。3060 で CPU を併用して中身だけ見た 26b-a4b は、12b と同じ傾向だった。
+- G4 でしか載らない LLM（gemma4:26b-a4b、gemma4:31b、qwen3.6:35b-a3b）の速さは、G4 を確保できず測れていない。3060 で CPU を併用して中身だけ見た（各 24 応答）限りでは、どれも e4b より電話応対として良いとは言えない。26b-a4b と 31b は 12b と同じく、できない作業を引き受ける。qwen3.6:35b-a3b は日本語の誤りが目立つ。今のシステムプロンプトでは、大きいモデルの利点は出ていない。
 
 環境変数（`ops.py up` / `ops.py e2e` に渡す。書かないものは今の既定値）:
 
