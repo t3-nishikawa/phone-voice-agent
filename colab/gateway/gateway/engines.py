@@ -4,6 +4,7 @@ import io
 import wave
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import numpy as np
 import soxr
 
@@ -14,11 +15,17 @@ if TYPE_CHECKING:
     from style_bert_vits2.tts_model import TTSModel
 
 
+def read_wav(wav: bytes) -> tuple[np.ndarray, int]:
+    """A 16-bit WAV's first channel and its sample rate."""
+    with wave.open(io.BytesIO(wav)) as w:
+        rate, channels = w.getframerate(), w.getnchannels()
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    return np.ascontiguousarray(samples[::channels]), rate
+
+
 def pcm16k(wav: bytes) -> np.ndarray:
     """A mono 16-bit WAV as float32 at 16 kHz, what both STT engines read."""
-    with wave.open(io.BytesIO(wav)) as w:
-        rate = w.getframerate()
-        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    samples, rate = read_wav(wav)
     return soxr.resample(samples.astype(np.float32) / 32768, rate, 16000).astype(np.float32)
 
 
@@ -72,3 +79,30 @@ class StyleBertVits2TTS:
 
         sample_rate, audio = self._model.infer(text=text, language=Languages.JP, style=voice, length=1 / speed)
         return soxr.resample(audio, sample_rate, TTS_SAMPLE_RATE)
+
+
+class IrodoriTTS:
+    """Irodori-TTS through Irodori-TTS-Server, an OpenAI-compatible server on this machine (start.py runs it).
+
+    It has one voice: a clip start.py designs once from a caption, which every sentence copies.
+    """
+
+    voices = ("agent",)
+
+    def __init__(self, model_id: str, client: httpx.Client, seed: int = 1234) -> None:
+        self.model_id = model_id
+        self._client = client
+        self._seed = seed
+
+    def speech(self, text: str, voice: str, speed: float, caption: str | None = None) -> bytes:
+        body = {
+            "model": "irodori-tts", "input": text, "voice": voice, "response_format": "wav", "speed": speed,
+            "irodori": {"caption": caption, "seed": self._seed},
+        }
+        response = self._client.post("/v1/audio/speech", json=body)
+        response.raise_for_status()
+        return response.content
+
+    def synthesize(self, text: str, voice: str, speed: float) -> np.ndarray:
+        samples, rate = read_wav(self.speech(text, voice, speed))
+        return soxr.resample(samples, rate, TTS_SAMPLE_RATE)

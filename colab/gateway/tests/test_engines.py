@@ -1,13 +1,15 @@
 """The engine adapters' own work, around a fake model (no GPU needed)."""
 
 import io
+import json
 import wave
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import torch
 
-from gateway.engines import HaasSTT, WhisperSTT
+from gateway.engines import HaasSTT, IrodoriTTS, WhisperSTT
 
 
 class FakeNemoModel:
@@ -57,3 +59,18 @@ def test_whisper_gets_the_utterance_as_16khz_float_with_the_agents_options():
     ((audio, options),) = model.calls
     assert audio.dtype == np.float32 and len(audio) == 16000
     assert (options["language"], options["initial_prompt"], options["beam_size"]) == ("ja", "電話", 5)
+
+
+def test_irodori_asks_the_server_for_the_agent_voice_and_returns_24khz_int16():
+    bodies = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, content=wav(np.full(48000, 8192), 48000))
+
+    tts = IrodoriTTS("irodori", httpx.Client(base_url="http://irodori", transport=httpx.MockTransport(server)))
+    pcm = tts.synthesize("お電話ありがとうございます。", "agent", 1.0)
+    assert pcm.dtype == np.int16 and len(pcm) == 24000 and abs(int(pcm[12000]) - 8192) <= 2
+    (body,) = bodies
+    assert (body["input"], body["voice"], body["response_format"]) == ("お電話ありがとうございます。", "agent", "wav")
+    assert body["irodori"] == {"caption": None, "seed": 1234}

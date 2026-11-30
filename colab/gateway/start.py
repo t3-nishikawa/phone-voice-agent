@@ -13,7 +13,10 @@ Env, defaulting to the milestone 2 picks (docs/milestone-2.md):
                      or third-intelligence/Haas-ja-v1.0
     LLM_MODEL        Ollama model                  gemma3:4b
     TTS_REPO         Style-Bert-VITS2 model repo   litagin/sbv2_koharune_ami
+                     or an Irodori-TTS repo (Aratako/Irodori-TTS-v4.1-Small-MF), served by
+                     Irodori-TTS-Server from IRODORI_SERVER_DIR (a checkout after `uv sync`)
     TTS_MODEL        model directory in TTS_REPO   koharune-ami
+                     (for Irodori-TTS, the name clients send; its one voice is `agent`)
     PORT             8000
 """
 
@@ -35,19 +38,24 @@ import uvicorn
 from huggingface_hub import snapshot_download
 
 from gateway.app import TTS_SAMPLE_RATE, create_app, ollama_chat_body, wav_bytes
-from gateway.engines import HaasSTT, StyleBertVits2TTS, WhisperSTT
+from gateway.engines import HaasSTT, IrodoriTTS, StyleBertVits2TTS, WhisperSTT
 
 # The Hugging Face revisions measured in docs/milestone-2.md. Other repos load their latest.
 REVISIONS = {
     "dropbox-dash/faster-whisper-large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
     # docs/model-bench-g4.md
     "third-intelligence/Haas-ja-v1.0": "660728d39019e5e065046154beca44ac9a66a540",
+    "Aratako/Irodori-TTS-v4.1-Small-MF": "ccc78f5d480b6e51b69b2d5042a14c4da04fea6e",
     "kotoba-tech/kotoba-whisper-v2.0-faster": "f44edd35eaeb2274e85ac7b31fb2c6f59ff1c4bc",
     "litagin/sbv2_koharune_ami": "7af50fba79c52110046679eb5a0c8895afc5c584",
     "litagin/style_bert_vits2_jvnv": "205830ca1d49e666ddfbf2a755f0108e9cade4dd",
     "ku-nlp/deberta-v2-large-japanese-char-wwm": "547b0e8b044fba3f9b84d0ab9f990440bd130c8b",
 }
 SBV2_BERT = "ku-nlp/deberta-v2-large-japanese-char-wwm"
+IRODORI_URL = "http://127.0.0.1:8088"
+# The Irodori voice is designed once from this caption, then every sentence copies the clip.
+IRODORI_CAPTION = "落ち着いた、丁寧な話し方の若い女性。電話の受付担当。"
+IRODORI_REFERENCE = "お電話ありがとうございます。担当の者が承ります。ご予約の変更やお問い合わせなど、どうぞお気軽にお申し付けください。"
 OLLAMA_URL = "http://127.0.0.1:11434"
 OLLAMA_ENV = {
     "OLLAMA_HOST": "127.0.0.1:11434",
@@ -103,7 +111,9 @@ def load_stt(model_id: str, cache: Path) -> WhisperSTT | HaasSTT:
     return stt
 
 
-def load_tts(repo: str, model_id: str, cache: Path) -> StyleBertVits2TTS:
+def load_tts(repo: str, model_id: str, cache: Path) -> StyleBertVits2TTS | IrodoriTTS:
+    if "Irodori-TTS" in repo:
+        return load_irodori(repo, model_id, cache)
     from style_bert_vits2.constants import Languages
     from style_bert_vits2.nlp import bert_models
     from style_bert_vits2.tts_model import TTSModel
@@ -123,6 +133,47 @@ def load_tts(repo: str, model_id: str, cache: Path) -> StyleBertVits2TTS:
     tts = StyleBertVits2TTS(model_id, model)
     tts.synthesize(WARMUP_TEXT, tts.voices[0], 1.0)
     return tts
+
+
+def load_irodori(repo: str, model_id: str, cache: Path) -> IrodoriTTS:
+    server_dir = Path(os.environ.get("IRODORI_SERVER_DIR", "/nonexistent"))
+    if not (server_dir / ".venv/bin/python").exists():
+        sys.exit(f"TTS_REPO={repo} needs IRODORI_SERVER_DIR: an Aratako/Irodori-TTS-Server checkout after `uv sync`")
+    voices = cache / "irodori-voices"
+    voices.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        # The server would download the repo's latest revision; hand it the pinned file instead.
+        "IRODORI_CHECKPOINT": str(download(repo, cache, ["model.safetensors", "tokenizer/*"]) / "model.safetensors"),
+        "IRODORI_PRELOAD": "true",
+        "IRODORI_VOICES_DIR": str(voices),
+        "IRODORI_DEFAULT_CHUNKING_ENABLED": "false",
+        # shortcut: the server loads its codec (Aratako/Semantic-DACVAE-Japanese-32dim) unpinned, at
+        # the latest revision; pin it if a new revision ever changes the voice.
+        "HF_HUB_CACHE": str(cache / "hf"),
+    }
+    server = subprocess.Popen(
+        [str(server_dir / ".venv/bin/python"), "-m", "irodori_openai_tts", "--host", "127.0.0.1", "--port", "8088"],
+        cwd=server_dir, env=env,
+    )
+    atexit.register(server.terminate)
+    client = httpx.Client(base_url=IRODORI_URL, timeout=httpx.Timeout(120, connect=5))
+    deadline = time.monotonic() + 900
+    while not answers(client, "/health"):
+        if server.poll() is not None or time.monotonic() > deadline:
+            sys.exit("Irodori-TTS-Server did not come up")
+        time.sleep(2)
+    tts = IrodoriTTS(model_id, client)
+    (voices / f"{tts.voices[0]}.wav").write_bytes(tts.speech(IRODORI_REFERENCE, "none", 1.0, caption=IRODORI_CAPTION))
+    tts.synthesize(WARMUP_TEXT, tts.voices[0], 1.0)
+    return tts
+
+
+def answers(client: httpx.Client, path: str) -> bool:
+    try:
+        return client.get(path).status_code == 200
+    except httpx.TransportError:
+        return False
 
 
 def ollama_up() -> bool:

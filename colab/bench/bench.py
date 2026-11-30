@@ -227,9 +227,20 @@ def load_tts(spec: str, irodori_server: Path | None):
     if engine == "irodori":
         if irodori_server is None:
             raise ValueError("irodori needs --irodori-server")
-        return engines.IrodoriTTS(rest, irodori_server, start_cache)
-    repo, _, model_dir = rest.rpartition("/")
-    return start.load_tts(repo, model_dir, start_cache)
+        os.environ["IRODORI_SERVER_DIR"] = str(irodori_server)
+        repo, model_dir = rest, "irodori"
+    else:
+        repo, _, model_dir = rest.rpartition("/")
+    try:
+        return start.load_tts(repo, model_dir, start_cache)
+    except SystemExit as error:  # start.py exits when a model does not come up; the run goes on
+        raise RuntimeError(str(error)) from None
+
+
+def voice_of(tts) -> str:
+    """The agent's TTS_VOICE where the engine has it (Style-Bert-VITS2), else the engine's one voice."""
+    voices = getattr(tts, "voices", (TTS_VOICE,))
+    return TTS_VOICE if TTS_VOICE in voices else voices[0]
 
 
 def load_all(kind: str, specs: list[str], load) -> dict:
@@ -273,14 +284,14 @@ def stt_section(models: dict, speech: Path, reference: str, rounds: int) -> None
 def tts_section(voices: dict, reps: int, judge, audio_dir: Path | None) -> None:
     for tts in voices.values():
         for text in SENTENCES[:2]:
-            tts.synthesize(text, TTS_VOICE, 1.0)
+            tts.synthesize(text, voice_of(tts), 1.0)
     first: dict[str, list[np.ndarray]] = {spec: [] for spec in voices}
     for rep in range(reps):
         for spec, tts in voices.items():
             for i, text in enumerate(SENTENCES):
                 began = time.perf_counter()
                 try:
-                    pcm = tts.synthesize(text, TTS_VOICE, 1.0)
+                    pcm = tts.synthesize(text, voice_of(tts), 1.0)
                 except Exception as error:  # noqa: BLE001
                     emit({"stage": "tts", "model": spec, "rep": rep, "i": i, "error": repr(error)[:2000]})
                     continue
@@ -447,8 +458,6 @@ def main() -> None:
     if "tts" in sections:
         voices = load_all("tts", args.tts.split(","), lambda spec: load_tts(spec, args.irodori_server))
         tts_section(voices, args.tts_reps, judge, args.audio_dir)
-        for tts in voices.values():
-            getattr(tts, "close", lambda: None)()
     log("done")
 
 
