@@ -432,6 +432,7 @@ def main() -> None:
     args = parser.parse_args()
     out_path, start_cache = args.out, args.cache
     sections = args.sections.split(",")
+    start_cache.mkdir(parents=True, exist_ok=True)  # df in machine() needs it to exist
 
     emit(machine())
     emit({"stage": "plan", **{k: str(v) for k, v in vars(args).items() if k not in ("out", "cache", "speech", "audio_dir")}})
