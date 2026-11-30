@@ -369,7 +369,14 @@ def unload_all(client: httpx.Client) -> None:
         client.post("/api/generate", json={"model": entry["name"], "keep_alive": 0})
     while client.get("/api/ps").json().get("models"):
         time.sleep(0.5)
-    time.sleep(2)  # the runner process leaves the GPU after the model does
+    # The runner process leaves the GPU after the model does: wait until the memory stops falling.
+    used = gpu_used_mib()
+    while True:
+        time.sleep(1)
+        now = gpu_used_mib()
+        if now >= used:
+            return
+        used = now
 
 
 def pull(client: httpx.Client, model: str) -> bool:
@@ -405,8 +412,7 @@ def llm_section(models: list[str], rounds: int) -> None:
             llm_rounds(client, [baseline, model], rounds)
             client.post("/api/generate", json={"model": model, "keep_alive": 0})
             client.request("DELETE", "/api/delete", json={"model": model})
-    client.post("/api/generate", json={"model": baseline, "keep_alive": 0})
-    time.sleep(3)  # the runner leaves the GPU, so the STT and TTS loads below measure their own memory
+    unload_all(client)  # so the STT and TTS loads below measure their own memory
 
 
 def main() -> None:
