@@ -72,6 +72,7 @@ class UnexpectedOutput(Exception):
 SESSION_LINE = re.compile(r"\[(?P<name>[^\]]+)\] (?P<endpoint>\S+) \| Hardware: (?P<hardware>[^|]+?) \|")
 NO_SESSIONS = "No active sessions found on server."
 BALANCE = re.compile(r"Current balance: ([0-9.]+) compute units")
+RATE = re.compile(r"Usage rate: ([0-9.]+)/hr")
 
 
 def parse_sessions(output: str) -> list[Session]:
@@ -90,6 +91,13 @@ def parse_balance(output: str) -> float:
     """Read the compute-unit balance from `colab usage`."""
     if not (match := BALANCE.search(output)):
         raise UnexpectedOutput(f"`colab usage` printed no balance:\n{output}")
+    return float(match[1])
+
+
+def parse_rate(output: str) -> float:
+    """Read the compute units per hour that the assigned VMs cost from `colab usage`."""
+    if not (match := RATE.search(output)):
+        raise UnexpectedOutput(f"`colab usage` printed no usage rate:\n{output}")
     return float(match[1])
 
 

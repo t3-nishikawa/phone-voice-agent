@@ -26,3 +26,15 @@ def test_the_e2e_verdict_is_the_remote_result_line():
     assert ops.e2e_verdict(f"[remote 610s] {remote_serve.E2E_RESULT} FAIL\n") is False
     # The exec ended before printing one, e.g. its client lost the connection.
     assert ops.e2e_verdict("[remote 300s] [time] provision: 200.1s\n") is None
+
+
+def test_the_bench_verdict_is_the_remote_result_line():
+    assert ops.bench_verdict(f"[remote 900s] {remote_serve.BENCH_RESULT} PASS\n") is True
+    assert ops.bench_verdict(f"[remote 900s] {remote_serve.BENCH_RESULT} FAIL\n") is False
+    assert ops.bench_verdict("[remote 300s] [time] provision: 200.1s\n") is None
+
+
+def test_a_bench_record_is_read_from_the_remote_output_line():
+    line = '[remote  420s]   BENCH {"stage": "llm", "text": "はい。"}'
+    assert json.loads(ops.BENCH_RECORD.search(line)[1]) == {"stage": "llm", "text": "はい。"}
+    assert ops.BENCH_RECORD.search("[remote  420s]   [bench] done") is None

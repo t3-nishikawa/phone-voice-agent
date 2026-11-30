@@ -22,12 +22,18 @@ Env, set by the holder with `colab exec --env`: PVA_DEADLINE, PVA_CODE (the uplo
 `git archive`), PVA_SECRETS (the uploaded env file), PVA_RELAY_URL (https://<CloudFront>), and
 in E2E mode PVA_E2E_CALLS: once serving, run tools/e2e.py with that many calls, print the
 E2E_RESULT line, and end instead of serving until the deadline.
+
+In bench mode (`ops.py bench`), PVA_BENCH holds bench.py's arguments and PVA_TORCH the bench's
+torch group (cu126, or cu130 for Blackwell). The VM then runs no voice stack and gets no
+secrets: it runs colab/bench/bench.py, whose `BENCH {...}` lines ops.py collects, prints the
+BENCH_RESULT line, and ends.
 """
 
 import contextlib
 import hashlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -43,6 +49,8 @@ GATEWAY = WORK / "colab/gateway"
 AGENT = WORK / "voice-infra/agent"
 BRIDGE = WORK / "voice-infra/bridge"
 TOOLS = WORK / "tools"
+BENCH = WORK / "colab/bench"
+IRODORI_SERVER = WORK / "irodori-server"
 LIVEKIT = WORK / "bin/livekit-server"
 AGENT_HF = WORK / "hf"
 CACHE = Path("/content/models")
@@ -59,6 +67,9 @@ LIVEKIT_SHA256 = "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43
 LIVEKIT_TARBALL = (
     f"https://github.com/livekit/livekit/releases/download/v{LIVEKIT_VERSION}/livekit_{LIVEKIT_VERSION}_linux_amd64.tar.gz"
 )
+# Irodori-TTS-Server, a TTS candidate that bench.py starts in its own venv (docs/model-bench-g4.md).
+IRODORI_SERVER_REPO = "https://github.com/Aratako/Irodori-TTS-Server.git"
+IRODORI_SERVER_COMMIT = "b3c34e13f1c5a0c064bb8922e040c32e26dc6d1d"
 # The milestone 2 picks (docs/milestone-2.md). The gateway loads them and the agent asks for them.
 MODELS = {
     "STT_MODEL": "dropbox-dash/faster-whisper-large-v3-turbo",
@@ -75,6 +86,7 @@ AGENT_ENV = {
 EXPECT_WORDS = ("大男",)  # in the transcript of tools/fetch_speech.py's sample
 # ops.py reads these two lines from the exec's output.
 E2E_RESULT = "E2E result:"
+BENCH_RESULT = "bench result:"
 FINGERPRINTS = "sha256 of the secrets made on this VM:"
 # The request google.colab.runtime.unassign() makes; the reaper runs outside the kernel.
 REAPER = """
@@ -191,6 +203,29 @@ def provision(code: Path, e2e: bool) -> None:
     sync([GATEWAY, AGENT, BRIDGE, *([TOOLS] if e2e else [])])
 
 
+def provision_bench(code: Path, torch_group: str) -> None:
+    unpack(code)
+    sh("command -v zstd > /dev/null || (apt-get -qq update && apt-get -qq install -y zstd > /dev/null)")
+    sh(f"sh {GATEWAY}/install_ollama.sh /usr/local")
+    sh("curl -LsSf https://astral.sh/uv/0.9.21/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh")
+    sh(f"cd {BENCH} && {UV} sync --frozen --quiet --no-default-groups --group {torch_group}")
+    sh(
+        f"git clone -q {IRODORI_SERVER_REPO} {IRODORI_SERVER} && cd {IRODORI_SERVER}"
+        f" && git checkout -q {IRODORI_SERVER_COMMIT} && {UV} sync --frozen --quiet --extra cu128"
+    )
+    sh(f"{BENCH}/.venv/bin/python -I {TOOLS}/fetch_speech.py")
+
+
+def run_bench(args: list[str]) -> bool:
+    argv = [
+        str(BENCH / ".venv/bin/python"), "bench.py", "--speech", str(TOOLS / ".data/speech_full_8k.wav"),
+        "--cache", str(CACHE), "--irodori-server", str(IRODORI_SERVER), *args,
+    ]
+    passed = stream(argv, cwd=BENCH, env={**os.environ, "PYTHONUNBUFFERED": "1"}) == 0
+    say(resources())
+    return passed
+
+
 def log_tail(name: str, lines: int = 40) -> str:
     return "\n".join((WORK / f"{name}.log").read_text(errors="replace").splitlines()[-lines:])
 
@@ -302,15 +337,18 @@ def hold(deadline: float) -> None:
     say("TTL reached")
 
 
-def main(calls: int) -> bool:
-    """Serve until the deadline, or with calls, run the E2E and return whether it passed."""
+def main(calls: int, bench: str | None) -> bool:
+    """Serve until the deadline, or with calls, run the E2E, or the bench, and return whether it passed."""
     deadline = float(os.environ["PVA_DEADLINE"])
-    relay_url = os.environ["PVA_RELAY_URL"]
     subprocess.Popen(
         [sys.executable, "-c", REAPER.format(deadline=deadline)], start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     say(f"this VM ends itself in {(deadline - time.time()) / 60:.0f} min")
+    if bench is not None:
+        timed("provision", provision_bench, Path(os.environ["PVA_CODE"]), os.environ.get("PVA_TORCH", "cu126"))
+        return timed("bench", run_bench, shlex.split(bench))
+    relay_url = os.environ["PVA_RELAY_URL"]
     uploaded = read_secrets(Path(os.environ["PVA_SECRETS"]))
     keys = make_keys()
     timed("provision", provision, Path(os.environ["PVA_CODE"]), calls > 0)
@@ -338,14 +376,17 @@ def teardown() -> None:
 
 if __name__ == "__main__":
     calls = int(os.environ.get("PVA_E2E_CALLS", "0"))
+    bench = os.environ.get("PVA_BENCH")
     passed = False
     try:
-        passed = main(calls)
+        passed = main(calls, bench)
     except BaseException:
         say(traceback.format_exc())
     finally:
         if calls:
             say(f"{E2E_RESULT} {'PASS' if passed else 'FAIL'}")
+        if bench is not None:
+            say(f"{BENCH_RESULT} {'PASS' if passed else 'FAIL'}")
         say("stopping every process, unassigning this VM")
         try:
             teardown()

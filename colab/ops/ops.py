@@ -5,6 +5,7 @@
     uv run python ops.py down
     uv run python ops.py e2e [--calls 5]          # a VM that runs tools/e2e.py on itself, then always down
     uv run python ops.py check-log                # no secret may appear in `colab log`
+    uv run python ops.py bench --gpu G4 --out g4.jsonl [-- bench.py args]  # colab/bench on a VM, then always stop
 
 AWS runs only the relay behind CloudFront (`infra/ops/stack.sh up`). The VM runs the rest over
 127.0.0.1: the model gateway, livekit-server, the agent and the bridge, whose idle pool connects
@@ -17,6 +18,10 @@ running. That exec provisions the VM and serves, and Colab keeps a VM while its 
 When the exec ends, the holder runs `colab stop`. The VM also ends itself at the TTL, so a
 crash of this machine cannot keep it running past that. `e2e` runs the holder in E2E mode: once
 serving, its exec runs tools/e2e.py on the VM, prints the result, and ends.
+
+`bench` needs neither AWS nor the secrets: a VM of its own (BENCH_SESSION) runs
+colab/bench/bench.py, the records come back in the exec's output, and the VM is stopped
+whatever happens; it ends itself at the TTL too.
 
 The state comes from `colab sessions`, the relay's public /healthz, and whether a holder holds
 its lock (lifecycle.py). The secrets come from ~/.config/phone-voice-agent/secrets.env and never
@@ -50,10 +55,11 @@ from lifecycle import (
     UnexpectedOutput,
     derive_state,
     parse_balance,
+    parse_rate,
     parse_secrets,
     parse_sessions,
 )
-from remote_serve import E2E_RESULT, FINGERPRINTS, idle_bridges
+from remote_serve import BENCH_RESULT, E2E_RESULT, FINGERPRINTS, idle_bridges
 
 OPS = Path(__file__).resolve().parent
 REPO = OPS.parents[1]
@@ -68,6 +74,11 @@ ARCHIVE = ("colab/gateway", "voice-infra/agent", "voice-infra/bridge", "voice-in
 REMOTE_CODE = "/content/pva_code.tar.gz"
 REMOTE_SECRETS = "/content/pva_secrets.env"
 GPU = "T4"
+BENCH_SESSION = "pva-bench"
+BENCH_ARCHIVE = ("colab/gateway", "colab/bench", "tools/fetch_speech.py")
+# The bench's torch group by GPU: Blackwell (the G4) needs CUDA 12.8 or later (colab/bench/pyproject.toml).
+BENCH_TORCH = {"G4": "cu130"}
+BENCH_RECORD = re.compile(r"BENCH (\{.*\})$")
 POLL_S = 5
 GRACE_S = 120  # past the deadline, the holder kills its exec and stops the VM itself
 PR_SET_PDEATHSIG = 1
@@ -197,21 +208,26 @@ def describe(snap: Snapshot, relay: str) -> str:
     return "\n".join(lines)
 
 
-def stop_session() -> None:
+def stop_session(session: str = SESSION) -> None:
     try:
-        listed = any(s.name == SESSION for s in list_sessions())
+        listed = any(s.name == session for s in list_sessions())
     except (ColabError, UnexpectedOutput) as error:
         log(f"cannot list the sessions, stopping anyway: {error}")
         listed = True
     if listed:
-        timed("stop", colab, "stop", "-s", SESSION, timeout=300)
+        timed("stop", colab, "stop", "-s", session, timeout=300)
+
+
+def upload_code(session: str, paths: tuple[str, ...]) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        code = Path(tmp) / "code.tar.gz"
+        subprocess.run(["git", "archive", "--format=tar.gz", "-o", str(code), "HEAD", *paths], cwd=REPO, check=True)
+        colab("upload", "-s", session, str(code), REMOTE_CODE, timeout=600)
 
 
 def upload(secrets: Secrets, e2e: bool) -> None:
+    upload_code(SESSION, ARCHIVE)
     with tempfile.TemporaryDirectory() as tmp:
-        code = Path(tmp) / "code.tar.gz"
-        subprocess.run(["git", "archive", "--format=tar.gz", "-o", str(code), "HEAD", *ARCHIVE], cwd=REPO, check=True)
-        colab("upload", "-s", SESSION, str(code), REMOTE_CODE, timeout=600)
         env_file = Path(tmp) / "secrets.env"
         env_file.touch(mode=0o600)
         env_file.write_text(secrets.remote_env_file(e2e))
@@ -470,6 +486,83 @@ def e2e(secrets: Secrets, relay: str, args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def bench_verdict(text: str) -> bool | None:
+    """PASS (True) or FAIL from remote_serve's BENCH_RESULT line, or None when the exec ended without one."""
+    results = re.findall(re.escape(BENCH_RESULT) + r" (PASS|FAIL)", text)
+    return results[-1] == "PASS" if results else None
+
+
+def bench(args: argparse.Namespace) -> int:
+    """A VM that runs colab/bench/bench.py on its GPU; its records go to args.out. The VM is always stopped."""
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, exit_on_signal)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = (STATE_DIR / "bench.lock").open("a")
+    if not take_lock(lock):
+        info("another bench is running")
+        return 1
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    log_path = args.out.with_suffix(".log")
+    before = parse_balance(colab("usage"))
+    deadline = time.time() + args.ttl_minutes * 60
+    env = {
+        "PVA_DEADLINE": deadline, "PVA_CODE": REMOTE_CODE, "PVA_TORCH": BENCH_TORCH.get(args.gpu, "cu126"),
+        "PVA_BENCH": " ".join(arg for arg in args.bench_args if arg != "--") or "--sections llm,stt,tts",
+    }
+    child, records, verdict, left = None, 0, None, []
+    try:
+        info(f"{BENCH_SESSION} on a {args.gpu}; the VM ends itself in {args.ttl_minutes:.0f} min; output: {log_path}")
+        began = time.time()
+        timed("create", colab, "new", "-s", BENCH_SESSION, "--gpu", args.gpu, timeout=900)
+        rate = parse_rate(colab("usage"))
+        log(f"the VM costs {rate:.2f} compute units per hour")
+        if args.max_cu and rate > 0 and began + args.max_cu / rate * 3600 < deadline:
+            deadline = began + args.max_cu / rate * 3600
+            env["PVA_DEADLINE"] = deadline
+            log(f"--max-cu {args.max_cu}: the VM ends itself in {(deadline - time.time()) / 60:.0f} min")
+        timed("upload", upload_code, BENCH_SESSION, BENCH_ARCHIVE)
+        child = subprocess.Popen(
+            [
+                COLAB, "exec", "-s", BENCH_SESSION, "-f", str(OPS / "remote_serve.py"), "--timeout", "0",
+                *(arg for key, value in env.items() for arg in ("--env", f"{key}={value}")),
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            preexec_fn=die_with_parent,
+        )
+        watchdog = threading.Timer(deadline + GRACE_S - time.time(), child.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        with log_path.open("w") as output, args.out.open("a") as out:
+            for line in child.stdout:
+                output.write(line)
+                if match := BENCH_RECORD.search(line.rstrip()):
+                    out.write(match[1] + "\n")
+                    out.flush()
+                    records += 1
+                else:
+                    sys.stderr.write(line)
+        log(f"colab exec exited {child.wait()}")
+        verdict = bench_verdict(log_path.read_text())
+    finally:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_IGN)
+        info("cleaning up: stop, then `colab sessions`. Ctrl-C is ignored until the VM is gone")
+        try:
+            if child is not None and child.poll() is None:
+                child.kill()
+            stop_session(BENCH_SESSION)
+            wait_for(lambda: all(s.name != BENCH_SESSION for s in list_sessions()), 120, f"{BENCH_SESSION} to go")
+            left = list_sessions()
+        finally:
+            usage = colab("usage")
+            print(usage.strip())
+            print(f"compute units spent: {before - parse_balance(usage):.2f}")
+    print(f"{records} records appended to {args.out}")
+    print(f"remote bench: {'no result line, see ' + str(log_path) if verdict is None else 'PASS' if verdict else 'FAIL'}")
+    print(f"colab sessions after stop: {', '.join(f'[{s.name}] {s.endpoint}' for s in left) or 'none'}")
+    return 0 if verdict and not left else 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -481,6 +574,12 @@ def main() -> None:
     commands.add_parser("down", help="stop the VM; a no-op when it is absent")
     commands.add_parser("status", help="print the state")
     commands.add_parser("check-log", help="fail if a secret value appears in `colab log`")
+    bench_parser = commands.add_parser("bench", help="run colab/bench/bench.py on a VM of its own, then stop it")
+    bench_parser.add_argument("--gpu", default=GPU, help="what `colab new --gpu` takes: T4, L4, G4, ...")
+    bench_parser.add_argument("--out", type=Path, required=True, help="append the records (JSON Lines) here")
+    bench_parser.add_argument("--ttl-minutes", type=float, default=120, help="the VM ends itself this long after it starts")
+    bench_parser.add_argument("--max-cu", type=float, help="end the VM sooner, so that it costs at most this many compute units")
+    bench_parser.add_argument("bench_args", nargs=argparse.REMAINDER, help="passed on to bench.py, after --")
     holder_parser = commands.add_parser("holder")  # started by up and e2e
     holder_parser.add_argument("--ttl-s", type=float, required=True)
     holder_parser.add_argument("--e2e-calls", type=int, default=0)
@@ -502,6 +601,11 @@ def main() -> None:
                 sys.exit(130)
         case "check-log":
             sys.exit(check_log(load_secrets()))
+        case "bench":
+            try:
+                sys.exit(bench(args))
+            except KeyboardInterrupt:
+                sys.exit(130)
         case "holder":
             sys.exit(holder(load_secrets(e2e=args.e2e_calls > 0), relay_url(), args.ttl_s, args.e2e_calls))
 

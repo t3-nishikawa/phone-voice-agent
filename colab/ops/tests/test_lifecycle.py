@@ -8,6 +8,7 @@ from lifecycle import (
     UnexpectedOutput,
     derive_state,
     parse_balance,
+    parse_rate,
     parse_secrets,
     parse_sessions,
 )
@@ -49,8 +50,9 @@ def test_sessions_unreadable_output_is_an_error_not_absent():
         parse_sessions("Traceback (most recent call last):\n  ...\nHTTPError: 401\n")
 
 
-def test_balance():
-    assert parse_balance("Current balance: 595.78 compute units\nUsage rate: 1.84/hr\nActive assignments: 1\n") == 595.78
+def test_balance_and_rate():
+    usage = "Current balance: 595.78 compute units\nUsage rate: 1.84/hr\nActive assignments: 1\n"
+    assert (parse_balance(usage), parse_rate(usage)) == (595.78, 1.84)
 
 
 @pytest.mark.parametrize(
