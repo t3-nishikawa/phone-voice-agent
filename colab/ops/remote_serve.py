@@ -215,6 +215,16 @@ def provision(code: Path, e2e: bool) -> None:
     sh("curl -LsSf https://astral.sh/uv/0.9.21/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh")
     install_livekit()
     sync([GATEWAY, AGENT, BRIDGE, *([TOOLS] if e2e else [])], os.environ.get("PVA_TORCH", "cu126"))
+    if "Irodori-TTS" in model_settings().get("TTS_REPO", ""):
+        install_irodori_server()
+
+
+def install_irodori_server() -> None:
+    """Irodori-TTS-Server in its own venv; the gateway runs it for an Irodori-TTS TTS_REPO."""
+    sh(
+        f"git clone -q {IRODORI_SERVER_REPO} {IRODORI_SERVER} && cd {IRODORI_SERVER}"
+        f" && git checkout -q {IRODORI_SERVER_COMMIT} && {UV} sync --frozen --quiet --extra cu128 --compile-bytecode"
+    )
 
 
 def provision_bench(code: Path, torch_group: str) -> None:
@@ -223,10 +233,7 @@ def provision_bench(code: Path, torch_group: str) -> None:
     sh(f"sh {GATEWAY}/install_ollama.sh /usr/local")
     sh("curl -LsSf https://astral.sh/uv/0.9.21/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh")
     sh(f"cd {BENCH} && {UV} sync --frozen --quiet --no-default-groups --group {torch_group} --compile-bytecode")
-    sh(
-        f"git clone -q {IRODORI_SERVER_REPO} {IRODORI_SERVER} && cd {IRODORI_SERVER}"
-        f" && git checkout -q {IRODORI_SERVER_COMMIT} && {UV} sync --frozen --quiet --extra cu128"
-    )
+    install_irodori_server()
     sh(f"{BENCH}/.venv/bin/python -I {TOOLS}/fetch_speech.py")
 
 
@@ -280,7 +287,7 @@ def start(
 def start_gateway(keys: dict[str, str]) -> None:
     env = {
         **model_settings(), "MODELS_API_KEY": keys["MODELS_API_KEY"], "MODEL_CACHE_DIR": str(CACHE),
-        "PORT": str(GATEWAY_PORT),
+        "PORT": str(GATEWAY_PORT), "IRODORI_SERVER_DIR": str(IRODORI_SERVER),
     }
     start("gateway", [str(GATEWAY / ".venv/bin/python"), "start.py"], GATEWAY, env,
           lambda: answers(f"{GATEWAY_URL}/healthz"), timeout=1800, show="[start")
