@@ -196,11 +196,15 @@ def model_settings() -> dict[str, str]:
 def sync(projects: Iterable[Path], torch_group: str = "cu126") -> None:
     """The projects' venvs, then the agent's turn-detector weights, as the Dockerfiles build them.
 
+    The bytecode is compiled at sync, as UV_COMPILE_BYTECODE does in the Dockerfiles: on a fresh T4
+    the bench's Style-Bert-VITS2 lost the spaces between phonemes (the same failure went away
+    locally with fresh bytecode), and compiling up front also takes the first import off startup.
+
     uv fetches Python 3.12 when the VM's does not match requires-python.
     """
     for project in projects:
         groups = f"--no-default-groups --group {torch_group}" if project == GATEWAY else "--no-dev"
-        sh(f"cd {project} && {UV} sync --frozen {groups} --quiet")
+        sh(f"cd {project} && {UV} sync --frozen {groups} --quiet --compile-bytecode")
     sh(f"cd {AGENT} && HF_HOME={AGENT_HF} .venv/bin/python -m livekit.agents download-files")
 
 
@@ -218,7 +222,7 @@ def provision_bench(code: Path, torch_group: str) -> None:
     sh("command -v zstd > /dev/null || (apt-get -qq update && apt-get -qq install -y zstd > /dev/null)")
     sh(f"sh {GATEWAY}/install_ollama.sh /usr/local")
     sh("curl -LsSf https://astral.sh/uv/0.9.21/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh")
-    sh(f"cd {BENCH} && {UV} sync --frozen --quiet --no-default-groups --group {torch_group}")
+    sh(f"cd {BENCH} && {UV} sync --frozen --quiet --no-default-groups --group {torch_group} --compile-bytecode")
     sh(
         f"git clone -q {IRODORI_SERVER_REPO} {IRODORI_SERVER} && cd {IRODORI_SERVER}"
         f" && git checkout -q {IRODORI_SERVER_COMMIT} && {UV} sync --frozen --quiet --extra cu128"
