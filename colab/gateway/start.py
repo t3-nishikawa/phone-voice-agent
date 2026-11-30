@@ -32,7 +32,7 @@ import numpy as np
 import uvicorn
 from huggingface_hub import snapshot_download
 
-from gateway.app import TTS_SAMPLE_RATE, create_app, wav_bytes
+from gateway.app import TTS_SAMPLE_RATE, create_app, ollama_chat_body, wav_bytes
 from gateway.engines import StyleBertVits2TTS, WhisperSTT
 
 # The Hugging Face revisions measured in docs/milestone-2.md. Other repos load their latest.
@@ -162,7 +162,7 @@ def warm_up_llm(model: str) -> None:
         started = time.monotonic()
         response = httpx.post(
             f"{OLLAMA_URL}/v1/chat/completions",
-            json={"model": model, "messages": messages, "max_tokens": 32},
+            json=ollama_chat_body({"model": model, "messages": messages, "max_tokens": 32}),
             timeout=600,
         )
         response.raise_for_status()

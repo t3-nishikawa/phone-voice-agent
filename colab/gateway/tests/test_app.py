@@ -137,10 +137,16 @@ def test_streamed_chat_is_relayed_line_for_line_and_timed(client, ollama_request
     response = client.post("/v1/chat/completions", headers=AUTH, json=body)
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.text.split("\n") == SSE_LINES + [""]
-    assert json.loads(ollama_requests[0].content) == body
+    assert json.loads(ollama_requests[0].content) == {**body, "reasoning_effort": "none"}
     entry = logged(client)[0]
     assert (entry["reply"], entry["messages"]) == ("はい、承知しました。", body["messages"])
     assert 0 <= entry["first_token_s"] <= entry["seconds"]
+
+
+def test_chat_keeps_the_reasoning_effort_a_client_sets(client, ollama_requests):
+    body = {"model": "fake-llm", "stream": True, "reasoning_effort": "low", "messages": []}
+    client.post("/v1/chat/completions", headers=AUTH, json=body)
+    assert json.loads(ollama_requests[0].content)["reasoning_effort"] == "low"
 
 
 def test_unstreamed_chat_is_relayed(client):

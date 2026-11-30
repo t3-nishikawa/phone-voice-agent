@@ -82,6 +82,16 @@ def wav_bytes(pcm: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
+def ollama_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+    """The chat request as Ollama gets it: thinking off unless the client asked for it.
+
+    A thinking model (Gemma 4, Qwen 3.5 and later) otherwise reasons for seconds before its
+    first word. Ollama's OpenAI endpoint reads `reasoning_effort` ("none" turns thinking off
+    and models without thinking accept it); it ignores `think`.
+    """
+    return {"reasoning_effort": "none", **body}
+
+
 def content_delta(sse_line: str) -> str:
     if not sse_line.startswith("data: ") or sse_line == "data: [DONE]":
         return ""
@@ -159,7 +169,9 @@ def create_app(
             "llm", model=body.get("model"), stream=stream, messages=body.get("messages", []), reply=""
         )
         started = time.perf_counter()
-        upstream = await ollama.send(ollama.build_request("POST", "/v1/chat/completions", json=body), stream=True)
+        upstream = await ollama.send(
+            ollama.build_request("POST", "/v1/chat/completions", json=ollama_chat_body(body)), stream=True
+        )
 
         if not stream or upstream.status_code != 200:
             content = await upstream.aread()
