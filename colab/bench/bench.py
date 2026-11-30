@@ -366,15 +366,30 @@ def llm_rounds(client: httpx.Client, models: list[str], rounds: int) -> None:
             log(f"llm {model} round {rnd} done")
 
 
-def pull(model: str) -> bool:
-    """The gateway's pull, load and warm-up; the time includes the download."""
+def unload_all(client: httpx.Client) -> None:
+    for entry in client.get("/api/ps").json().get("models", []):
+        client.post("/api/generate", json={"model": entry["name"], "keep_alive": 0})
+    while client.get("/api/ps").json().get("models"):
+        time.sleep(0.5)
+    time.sleep(2)  # the runner process leaves the GPU after the model does
+
+
+def pull(client: httpx.Client, model: str) -> bool:
+    """The gateway's pull, load and warm-up, alone on the GPU; the time includes the download.
+
+    The GPU memory is nvidia-smi's difference, with the context Ollama allocates: /api/ps
+    reports a fraction of it for Gemma 4 (375 MiB for gemma4:e4b).
+    """
+    unload_all(client)
+    before = gpu_used_mib()
     began = time.perf_counter()
     try:
         start.pull_and_load_llm(model)
     except SystemExit as error:  # start.py exits on a failed pull; one bad tag must not end the run
         emit({"stage": "load", "kind": "llm", "model": model, "error": str(error)})
         return False
-    emit({"stage": "load", "kind": "llm", "model": model, "load_s": round(time.perf_counter() - began, 2)})
+    emit({"stage": "load", "kind": "llm", "model": model, "load_s": round(time.perf_counter() - began, 2),
+          "vram_mib": gpu_used_mib() - before})
     return True
 
 
@@ -382,12 +397,13 @@ def llm_section(models: list[str], rounds: int) -> None:
     start.start_ollama(start_cache)
     client = httpx.Client(base_url=start.OLLAMA_URL, timeout=httpx.Timeout(300, connect=5))
     baseline, *candidates = models
-    if not pull(baseline):
+    if not pull(client, baseline):
         return
     for model in candidates or [baseline]:
         if model == baseline:
             llm_rounds(client, [baseline], rounds)
-        elif pull(model):
+        elif pull(client, model):
+            start.warm_up_llm(baseline)  # pull() unloaded it; load it again with the gateway's warm-up
             llm_rounds(client, [baseline, model], rounds)
             client.post("/api/generate", json={"model": model, "keep_alive": 0})
             client.request("DELETE", "/api/delete", json={"model": model})

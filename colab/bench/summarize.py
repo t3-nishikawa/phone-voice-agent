@@ -80,12 +80,9 @@ def llm_table(records: list[dict]) -> list[str]:
             replies[r["model"]].append(r)
     if not replies:
         return []
-    size = {}
-    for r in records:
-        if r["stage"] == "llm_vram" and r["size_vram_mib"]:
-            size[r["model"]] = max(size.get(r["model"], 0), r["size_vram_mib"])
+    size = vram(records, "llm")
     rows = [
-        "| モデル | VRAM（Ollama） | 最初のトークン 中央値（範囲） | 最初の文 中央値（範囲） | 全体 中央値 | 長さ 中央値 | tok/s 中央値 | 思考の文字数 | 問題のある応答 | 失敗 | 応答数 |",
+        "| モデル | VRAM | 最初のトークン 中央値（範囲） | 最初の文 中央値（範囲） | 全体 中央値 | 長さ 中央値 | tok/s 中央値 | 思考の文字数 | 問題のある応答 | 失敗 | 応答数 |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for model, rs in replies.items():
