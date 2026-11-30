@@ -1,6 +1,7 @@
 """The real models behind the gateway's SpeechToText and TextToSpeech. start.py loads them."""
 
 import io
+import wave
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -13,6 +14,14 @@ if TYPE_CHECKING:
     from style_bert_vits2.tts_model import TTSModel
 
 
+def pcm16k(wav: bytes) -> np.ndarray:
+    """A mono 16-bit WAV as float32 at 16 kHz, what the STT engine reads."""
+    with wave.open(io.BytesIO(wav)) as w:
+        rate = w.getframerate()
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    return soxr.resample(samples.astype(np.float32) / 32768, rate, 16000).astype(np.float32)
+
+
 class WhisperSTT:
     def __init__(self, model_id: str, model: "WhisperModel", beam_size: int = 5) -> None:
         self.model_id = model_id
@@ -21,8 +30,10 @@ class WhisperSTT:
 
     def transcribe(self, wav: bytes, language: str | None, prompt: str | None) -> str:
         # The agent sends one VAD-cut utterance at a time, so no VAD or cross-window context here.
+        # faster-whisper's own decoding (decode_audio) runs gc.collect() on every call, which takes
+        # 0.1 s and more once a process holds as many objects as this one; the WAV needs none of it.
         segments, _ = self._model.transcribe(
-            io.BytesIO(wav),
+            pcm16k(wav),
             language=language,
             initial_prompt=prompt,
             beam_size=self._beam_size,
