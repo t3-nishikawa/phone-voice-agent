@@ -1,6 +1,7 @@
 # The Colab runtime in a container: the same start.py, Ollama and models on the local GPU.
 FROM nvidia/cuda:12.6.3-base-ubuntu24.04
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd \
+# git: uv fetches haas-asr from its repository
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git zstd \
     && rm -rf /var/lib/apt/lists/*
 COPY install_ollama.sh /tmp/
 RUN sh /tmp/install_ollama.sh /usr/local && rm /tmp/install_ollama.sh

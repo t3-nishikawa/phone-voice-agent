@@ -9,7 +9,8 @@ start reuses it; an Ollama server that is already up is reused too.
 Env, defaulting to the milestone 2 picks (docs/milestone-2.md):
     MODELS_API_KEY   required; clients send it as `Authorization: Bearer ...`
     MODEL_CACHE_DIR  required; Hugging Face downloads go to hf/, Ollama models to ollama/
-    STT_MODEL        faster-whisper model repo     dropbox-dash/faster-whisper-large-v3-turbo
+    STT_MODEL        faster-whisper model repo,    dropbox-dash/faster-whisper-large-v3-turbo
+                     or third-intelligence/Haas-ja-v1.0
     LLM_MODEL        Ollama model                  gemma3:4b
     TTS_REPO         Style-Bert-VITS2 model repo   litagin/sbv2_koharune_ami
     TTS_MODEL        model directory in TTS_REPO   koharune-ami
@@ -25,7 +26,7 @@ import time
 from pathlib import Path
 
 # Loads libcublas.so.12 from the nvidia wheels; ctranslate2 (faster-whisper) finds it only then.
-import torch  # noqa: F401
+import torch
 
 import httpx
 import numpy as np
@@ -33,11 +34,13 @@ import uvicorn
 from huggingface_hub import snapshot_download
 
 from gateway.app import TTS_SAMPLE_RATE, create_app, ollama_chat_body, wav_bytes
-from gateway.engines import StyleBertVits2TTS, WhisperSTT
+from gateway.engines import HaasSTT, StyleBertVits2TTS, WhisperSTT
 
 # The Hugging Face revisions measured in docs/milestone-2.md. Other repos load their latest.
 REVISIONS = {
     "dropbox-dash/faster-whisper-large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+    # docs/model-bench-g4.md
+    "third-intelligence/Haas-ja-v1.0": "660728d39019e5e065046154beca44ac9a66a540",
     "kotoba-tech/kotoba-whisper-v2.0-faster": "f44edd35eaeb2274e85ac7b31fb2c6f59ff1c4bc",
     "litagin/sbv2_koharune_ami": "7af50fba79c52110046679eb5a0c8895afc5c584",
     "litagin/style_bert_vits2_jvnv": "205830ca1d49e666ddfbf2a755f0108e9cade4dd",
@@ -74,11 +77,19 @@ def download(repo: str, cache: Path, patterns: list[str] | None = None) -> Path:
     return Path(path)
 
 
-def load_stt(model_id: str, cache: Path) -> WhisperSTT:
-    from faster_whisper import WhisperModel
+def load_stt(model_id: str, cache: Path) -> WhisperSTT | HaasSTT:
+    if "Haas" in model_id:
+        import haas_asr
 
-    path = download(model_id, cache)
-    stt = WhisperSTT(model_id, WhisperModel(str(path), device="cuda", compute_type="float16"))
+        nemo = next(download(model_id, cache, ["*.nemo"]).glob("*.nemo"))
+        # The card's numbers are bfloat16; the T4 has no bfloat16, so it runs float16.
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+        stt = HaasSTT(model_id, haas_asr.load_model(nemo, dtype=dtype))
+    else:
+        from faster_whisper import WhisperModel
+
+        path = download(model_id, cache)
+        stt = WhisperSTT(model_id, WhisperModel(str(path), device="cuda", compute_type="float16"))
     stt.transcribe(wav_bytes(np.zeros(TTS_SAMPLE_RATE, dtype=np.int16)), "ja", None)
     return stt
 

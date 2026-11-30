@@ -6,7 +6,16 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from gateway.engines import WhisperSTT
+from gateway.engines import HaasSTT, WhisperSTT
+
+
+class FakeNemoModel:
+    def __init__(self) -> None:
+        self.audio: list[np.ndarray] = []
+
+    def transcribe(self, audio: list[np.ndarray], verbose: bool):
+        self.audio += audio
+        return [SimpleNamespace(text="紋服の初老の大男は文士")]
 
 
 def wav(samples: np.ndarray, rate: int) -> bytes:
@@ -17,6 +26,15 @@ def wav(samples: np.ndarray, rate: int) -> bytes:
         w.setframerate(rate)
         w.writeframes(samples.astype(np.int16).tobytes())
     return buf.getvalue()
+
+
+def test_haas_gets_the_utterance_as_16khz_float_and_returns_its_text():
+    model = FakeNemoModel()
+    stt = HaasSTT("third-intelligence/Haas-ja-v1.0", model)
+    assert stt.transcribe(wav(np.full(8000, 16384), 8000), "ja", None) == "紋服の初老の大男は文士"
+    (audio,) = model.audio
+    assert audio.dtype == np.float32 and len(audio) == 16000
+    assert abs(float(np.median(audio)) - 0.5) < 0.01
 
 
 class FakeWhisperModel:

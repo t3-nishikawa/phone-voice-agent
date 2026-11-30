@@ -2,7 +2,7 @@
 
 import io
 import wave
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soxr
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 def pcm16k(wav: bytes) -> np.ndarray:
-    """A mono 16-bit WAV as float32 at 16 kHz, what the STT engine reads."""
+    """A mono 16-bit WAV as float32 at 16 kHz, what both STT engines read."""
     with wave.open(io.BytesIO(wav)) as w:
         rate = w.getframerate()
         samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
@@ -42,6 +42,18 @@ class WhisperSTT:
             vad_filter=False,
         )
         return "".join(s.text for s in segments).strip()
+
+
+class HaasSTT:
+    """Haas-ja-v1.0 (NeMo FastConformer-TDT, Japanese only); the model is haas_asr.load_model's."""
+
+    def __init__(self, model_id: str, model: Any) -> None:
+        self.model_id = model_id
+        self._model = model
+
+    def transcribe(self, wav: bytes, language: str | None, prompt: str | None) -> str:
+        # Japanese only, and no prompt: NeMo's phrase boosting is a different mechanism.
+        return self._model.transcribe([pcm16k(wav)], verbose=False)[0].text
 
 
 class StyleBertVits2TTS:
