@@ -1,6 +1,6 @@
 """Run the voice stack on a Colab T4 without a browser: up, down, status, and an E2E that always cleans up.
 
-    uv run python ops.py up [--ttl-minutes 120]   # prints PUBLIC_URL=... once the VM takes calls
+    uv run python ops.py up [--ttl-minutes 120] [--gpu G4]  # prints PUBLIC_URL=... once the VM takes calls
     uv run python ops.py status
     uv run python ops.py down
     uv run python ops.py e2e [--calls 5]          # a VM that runs tools/e2e.py on itself, then always down
@@ -22,6 +22,9 @@ serving, its exec runs tools/e2e.py on the VM, prints the result, and ends.
 `bench` needs neither AWS nor the secrets: a VM of its own (BENCH_SESSION) runs
 colab/bench/bench.py, the records come back in the exec's output, and the VM is stopped
 whatever happens; it ends itself at the TTL too.
+
+Other models than the milestone 2 picks: set any of STT_MODEL, LLM_MODEL, TTS_REPO, TTS_MODEL
+and TTS_VOICE in the environment of `up` or `e2e`; the VM's gateway and agent get them.
 
 The state comes from `colab sessions`, the relay's public /healthz, and whether a holder holds
 its lock (lifecycle.py). The secrets come from ~/.config/phone-voice-agent/secrets.env and never
@@ -59,7 +62,7 @@ from lifecycle import (
     parse_secrets,
     parse_sessions,
 )
-from remote_serve import BENCH_RESULT, E2E_RESULT, FINGERPRINTS, idle_bridges
+from remote_serve import BENCH_RESULT, E2E_RESULT, FINGERPRINTS, MODEL_ENV, idle_bridges
 
 OPS = Path(__file__).resolve().parent
 REPO = OPS.parents[1]
@@ -76,8 +79,8 @@ REMOTE_SECRETS = "/content/pva_secrets.env"
 GPU = "T4"
 BENCH_SESSION = "pva-bench"
 BENCH_ARCHIVE = ("colab/gateway", "colab/bench", "tools/fetch_speech.py")
-# The bench's torch group by GPU: Blackwell (the G4) needs CUDA 12.8 or later (colab/bench/pyproject.toml).
-BENCH_TORCH = {"G4": "cu130"}
+# The torch group of the gateway and the bench, by GPU: Blackwell (the G4) needs CUDA 12.8 or later.
+TORCH_GROUP = {"G4": "cu130"}
 BENCH_RECORD = re.compile(r"BENCH (\{.*\})$")
 POLL_S = 5
 GRACE_S = 120  # past the deadline, the holder kills its exec and stops the VM itself
@@ -238,9 +241,13 @@ def die_with_parent() -> None:
     ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
-def exec_remote(deadline: float, relay: str, e2e_calls: int) -> subprocess.Popen:
+def exec_remote(deadline: float, relay: str, e2e_calls: int, gpu: str) -> subprocess.Popen:
     """The `colab exec` of remote_serve.py. It dies with the holder, even on SIGKILL."""
-    env = {"PVA_DEADLINE": deadline, "PVA_CODE": REMOTE_CODE, "PVA_SECRETS": REMOTE_SECRETS, "PVA_RELAY_URL": relay}
+    env = {
+        "PVA_DEADLINE": deadline, "PVA_CODE": REMOTE_CODE, "PVA_SECRETS": REMOTE_SECRETS, "PVA_RELAY_URL": relay,
+        "PVA_TORCH": TORCH_GROUP.get(gpu, "cu126"),
+        **{key: os.environ[key] for key in MODEL_ENV if os.environ.get(key)},
+    }
     if e2e_calls:
         env["PVA_E2E_CALLS"] = e2e_calls
     return subprocess.Popen(
@@ -267,7 +274,7 @@ def take_lock(lock) -> bool:
     return False
 
 
-def holder(secrets: Secrets, relay: str, ttl_s: float, e2e_calls: int) -> int:
+def holder(secrets: Secrets, relay: str, ttl_s: float, e2e_calls: int, gpu: str = GPU) -> int:
     lock = LOCK.open("a")
     if not take_lock(lock):
         log("another holder is running")
@@ -283,10 +290,10 @@ def holder(secrets: Secrets, relay: str, ttl_s: float, e2e_calls: int) -> int:
     child = None
     try:
         enter(HolderPhase.CREATING)
-        timed("create", colab, "new", "-s", SESSION, "--gpu", GPU, timeout=600)
+        timed("create", colab, "new", "-s", SESSION, "--gpu", gpu, timeout=600)
         timed("upload", upload, secrets, e2e_calls > 0)
         enter(HolderPhase.HOLDING)
-        child = exec_remote(deadline, relay, e2e_calls)
+        child = exec_remote(deadline, relay, e2e_calls, gpu)
         watchdog = threading.Timer(deadline + GRACE_S - time.time(), child.kill)
         watchdog.daemon = True
         watchdog.start()
@@ -309,11 +316,14 @@ def holder(secrets: Secrets, relay: str, ttl_s: float, e2e_calls: int) -> int:
     return 0
 
 
-def spawn_holder(ttl_s: float, e2e_calls: int = 0) -> subprocess.Popen:
+def spawn_holder(ttl_s: float, e2e_calls: int = 0, gpu: str = GPU) -> subprocess.Popen:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with LOG.open("w") as out:
         return subprocess.Popen(
-            [sys.executable, str(OPS / "ops.py"), "holder", "--ttl-s", str(ttl_s), "--e2e-calls", str(e2e_calls)],
+            [
+                sys.executable, str(OPS / "ops.py"), "holder", "--ttl-s", str(ttl_s), "--e2e-calls", str(e2e_calls),
+                "--gpu", gpu,
+            ],
             cwd=OPS, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
         )
 
@@ -328,7 +338,7 @@ def pass_on_log(offset: int) -> int:
     return offset + len(chunk)
 
 
-def up(relay: str, ttl_s: float) -> int:
+def up(relay: str, ttl_s: float, gpu: str = GPU) -> int:
     if not relay_answers(relay):
         return 1
     spawned = None
@@ -362,7 +372,7 @@ def up(relay: str, ttl_s: float) -> int:
                 continue
             case State.ABSENT if spawned is None:
                 info(f"starting the holder; the VM ends itself in {ttl_s / 60:.0f} min; log: {LOG}")
-                spawned = spawn_holder(ttl_s)
+                spawned = spawn_holder(ttl_s, gpu=gpu)
             case _ if spawned is not None and spawned.poll() is not None and snap.holder is None:
                 info(f"the holder exited ({spawned.returncode}) without serving; see {LOG}")
                 return 1
@@ -456,7 +466,7 @@ def e2e(secrets: Secrets, relay: str, args: argparse.Namespace) -> int:
     try:
         with stopwatch(times, "up + e2e on the VM"):
             info(f"starting the holder for {args.calls} calls; the VM ends itself in {args.ttl_minutes:.0f} min; log: {LOG}")
-            spawned = spawn_holder(args.ttl_minutes * 60, args.calls)
+            spawned = spawn_holder(args.ttl_minutes * 60, args.calls, args.gpu)
             relayed = 0
             while spawned.poll() is None:
                 time.sleep(POLL_S)
@@ -506,7 +516,7 @@ def bench(args: argparse.Namespace) -> int:
     before = parse_balance(colab("usage"))
     deadline = time.time() + args.ttl_minutes * 60
     env = {
-        "PVA_DEADLINE": deadline, "PVA_CODE": REMOTE_CODE, "PVA_TORCH": BENCH_TORCH.get(args.gpu, "cu126"),
+        "PVA_DEADLINE": deadline, "PVA_CODE": REMOTE_CODE, "PVA_TORCH": TORCH_GROUP.get(args.gpu, "cu126"),
         "PVA_BENCH": " ".join(arg for arg in args.bench_args if arg != "--") or "--sections llm,stt,tts",
     }
     child, records, verdict, left = None, 0, None, []
@@ -570,6 +580,7 @@ def main() -> None:
     e2e_parser = commands.add_parser("e2e", help="a VM that runs tools/e2e.py on itself, then down")
     for p in (up_parser, e2e_parser):
         p.add_argument("--ttl-minutes", type=float, default=120, help="the VM ends itself this long after it starts")
+        p.add_argument("--gpu", default=GPU, help="what `colab new --gpu` takes: T4, L4, G4, ...")
     e2e_parser.add_argument("--calls", type=int, default=5)
     commands.add_parser("down", help="stop the VM; a no-op when it is absent")
     commands.add_parser("status", help="print the state")
@@ -583,12 +594,13 @@ def main() -> None:
     holder_parser = commands.add_parser("holder")  # started by up and e2e
     holder_parser.add_argument("--ttl-s", type=float, required=True)
     holder_parser.add_argument("--e2e-calls", type=int, default=0)
+    holder_parser.add_argument("--gpu", default=GPU)
     args = parser.parse_args()
 
     match args.command:
         case "up":
             load_secrets()  # a broken secrets file fails here, before a VM exists
-            sys.exit(up(relay_url(), args.ttl_minutes * 60))
+            sys.exit(up(relay_url(), args.ttl_minutes * 60, args.gpu))
         case "down":
             sys.exit(down(relay_url()))
         case "status":
@@ -607,7 +619,7 @@ def main() -> None:
             except KeyboardInterrupt:
                 sys.exit(130)
         case "holder":
-            sys.exit(holder(load_secrets(e2e=args.e2e_calls > 0), relay_url(), args.ttl_s, args.e2e_calls))
+            sys.exit(holder(load_secrets(e2e=args.e2e_calls > 0), relay_url(), args.ttl_s, args.e2e_calls, args.gpu))
 
 
 if __name__ == "__main__":

@@ -38,3 +38,14 @@ def test_teardown_kills_each_process_with_its_children(vm):
             return
         time.sleep(0.1)
     pytest.fail("the gateway's child outlived teardown")
+
+
+def test_the_models_the_holder_passes_on_replace_the_milestone_2_picks(monkeypatch):
+    for key in remote_serve.MODEL_ENV:
+        monkeypatch.delenv(key, raising=False)
+    assert remote_serve.model_settings() == {**remote_serve.MODELS, "TTS_VOICE": "Neutral"}
+    monkeypatch.setenv("STT_MODEL", "third-intelligence/Haas-ja-v1.0")
+    monkeypatch.setenv("LLM_MODEL", "")  # unset in effect: the default stays
+    settings = remote_serve.model_settings()
+    assert settings["STT_MODEL"] == "third-intelligence/Haas-ja-v1.0"
+    assert settings["LLM_MODEL"] == remote_serve.MODELS["LLM_MODEL"]

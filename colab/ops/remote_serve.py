@@ -19,9 +19,10 @@ exec unassigns the VM as soon as it stops serving for any reason, and a detached
 unassigns it 15 seconds after the deadline in case this exec is stuck.
 
 Env, set by the holder with `colab exec --env`: PVA_DEADLINE, PVA_CODE (the uploaded
-`git archive`), PVA_SECRETS (the uploaded env file), PVA_RELAY_URL (https://<CloudFront>), and
-in E2E mode PVA_E2E_CALLS: once serving, run tools/e2e.py with that many calls, print the
-E2E_RESULT line, and end instead of serving until the deadline.
+`git archive`), PVA_SECRETS (the uploaded env file), PVA_RELAY_URL (https://<CloudFront>),
+PVA_TORCH (the gateway's torch group: cu126, or cu130 for Blackwell), any of MODEL_ENV that
+replace the milestone 2 picks, and in E2E mode PVA_E2E_CALLS: once serving, run tools/e2e.py
+with that many calls, print the E2E_RESULT line, and end instead of serving until the deadline.
 
 In bench mode (`ops.py bench`), PVA_BENCH holds bench.py's arguments and PVA_TORCH the bench's
 torch group (cu126, or cu130 for Blackwell). The VM then runs no voice stack and gets no
@@ -83,6 +84,8 @@ AGENT_ENV = {
     "TURN_DETECTION": "multilingual",
     "AGENT_IDLE_PROCESSES": "1",
 }
+# The holder passes these on from its own environment, to run other models than MODELS.
+MODEL_ENV = ("STT_MODEL", "LLM_MODEL", "TTS_REPO", "TTS_MODEL", "TTS_VOICE")
 EXPECT_WORDS = ("大男",)  # in the transcript of tools/fetch_speech.py's sample
 # ops.py reads these two lines from the exec's output.
 E2E_RESULT = "E2E result:"
@@ -184,13 +187,20 @@ def install_livekit() -> None:
     )
 
 
-def sync(projects: Iterable[Path]) -> None:
+def model_settings() -> dict[str, str]:
+    """MODELS and the agent's TTS_VOICE, with what the holder passed on."""
+    defaults = {**MODELS, "TTS_VOICE": AGENT_ENV["TTS_VOICE"]}
+    return {**defaults, **{key: os.environ[key] for key in MODEL_ENV if os.environ.get(key)}}
+
+
+def sync(projects: Iterable[Path], torch_group: str = "cu126") -> None:
     """The projects' venvs, then the agent's turn-detector weights, as the Dockerfiles build them.
 
     uv fetches Python 3.12 when the VM's does not match requires-python.
     """
     for project in projects:
-        sh(f"cd {project} && {UV} sync --frozen --no-dev --quiet")
+        groups = f"--no-default-groups --group {torch_group}" if project == GATEWAY else "--no-dev"
+        sh(f"cd {project} && {UV} sync --frozen {groups} --quiet")
     sh(f"cd {AGENT} && HF_HOME={AGENT_HF} .venv/bin/python -m livekit.agents download-files")
 
 
@@ -200,7 +210,7 @@ def provision(code: Path, e2e: bool) -> None:
     sh(f"sh {GATEWAY}/install_ollama.sh /usr/local")
     sh("curl -LsSf https://astral.sh/uv/0.9.21/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh")
     install_livekit()
-    sync([GATEWAY, AGENT, BRIDGE, *([TOOLS] if e2e else [])])
+    sync([GATEWAY, AGENT, BRIDGE, *([TOOLS] if e2e else [])], os.environ.get("PVA_TORCH", "cu126"))
 
 
 def provision_bench(code: Path, torch_group: str) -> None:
@@ -264,7 +274,10 @@ def start(
 
 
 def start_gateway(keys: dict[str, str]) -> None:
-    env = {**MODELS, "MODELS_API_KEY": keys["MODELS_API_KEY"], "MODEL_CACHE_DIR": str(CACHE), "PORT": str(GATEWAY_PORT)}
+    env = {
+        **model_settings(), "MODELS_API_KEY": keys["MODELS_API_KEY"], "MODEL_CACHE_DIR": str(CACHE),
+        "PORT": str(GATEWAY_PORT),
+    }
     start("gateway", [str(GATEWAY / ".venv/bin/python"), "start.py"], GATEWAY, env,
           lambda: answers(f"{GATEWAY_URL}/healthz"), timeout=1800, show="[start")
     sh(f"du -sh {CACHE}")
@@ -282,7 +295,7 @@ def start_voice(keys: dict[str, str], bridge_token: str, relay_url: str) -> None
           {"LIVEKIT_KEYS": f"{keys['LIVEKIT_API_KEY']}: {keys['LIVEKIT_API_SECRET']}"},
           lambda: answers(LIVEKIT_HTTP_URL), timeout=60)
     agent = {
-        **MODELS, **AGENT_ENV, **livekit,
+        **AGENT_ENV, **model_settings(), **livekit,
         "MODELS_BASE_URL": f"{GATEWAY_URL}/v1",
         "MODELS_API_KEY": keys["MODELS_API_KEY"],
         "LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE": "0",
