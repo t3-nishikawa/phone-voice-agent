@@ -532,7 +532,7 @@ def bench(args: argparse.Namespace) -> int:
         watchdog = threading.Timer(deadline + GRACE_S - time.time(), child.kill)
         watchdog.daemon = True
         watchdog.start()
-        with log_path.open("w") as output, args.out.open("a") as out:
+        with log_path.open("w", buffering=1) as output, args.out.open("a") as out:
             for line in child.stdout:
                 output.write(line)
                 if match := BENCH_RECORD.search(line.rstrip()):
