@@ -52,8 +52,13 @@ class HaasSTT:
         self._model = model
 
     def transcribe(self, wav: bytes, language: str | None, prompt: str | None) -> str:
+        import torch
+
         # Japanese only, and no prompt: NeMo's phrase boosting is a different mechanism.
-        return self._model.transcribe([pcm16k(wav)], verbose=False)[0].text
+        # Without cuDNN: in float16 (the T4) it builds a convolution plan for every utterance length
+        # it has not seen, 0.3-1 s each, and every call has a new length. PyTorch's kernels build none.
+        with torch.backends.cudnn.flags(enabled=False):
+            return self._model.transcribe([pcm16k(wav)], verbose=False)[0].text
 
 
 class StyleBertVits2TTS:

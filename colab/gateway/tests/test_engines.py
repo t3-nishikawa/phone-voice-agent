@@ -5,6 +5,7 @@ import wave
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 
 from gateway.engines import HaasSTT, WhisperSTT
 
@@ -12,9 +13,11 @@ from gateway.engines import HaasSTT, WhisperSTT
 class FakeNemoModel:
     def __init__(self) -> None:
         self.audio: list[np.ndarray] = []
+        self.cudnn: list[bool] = []
 
     def transcribe(self, audio: list[np.ndarray], verbose: bool):
         self.audio += audio
+        self.cudnn.append(torch.backends.cudnn.enabled)
         return [SimpleNamespace(text="紋服の初老の大男は文士")]
 
 
@@ -35,6 +38,7 @@ def test_haas_gets_the_utterance_as_16khz_float_and_returns_its_text():
     (audio,) = model.audio
     assert audio.dtype == np.float32 and len(audio) == 16000
     assert abs(float(np.median(audio)) - 0.5) < 0.01
+    assert model.cudnn == [False] and torch.backends.cudnn.enabled  # off for the call only
 
 
 class FakeWhisperModel:

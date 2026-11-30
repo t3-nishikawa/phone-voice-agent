@@ -18,6 +18,7 @@ Env, defaulting to the milestone 2 picks (docs/milestone-2.md):
 """
 
 import atexit
+import copy
 import json
 import os
 import subprocess
@@ -80,11 +81,19 @@ def download(repo: str, cache: Path, patterns: list[str] | None = None) -> Path:
 def load_stt(model_id: str, cache: Path) -> WhisperSTT | HaasSTT:
     if "Haas" in model_id:
         import haas_asr
+        from omegaconf import open_dict
 
         nemo = next(download(model_id, cache, ["*.nemo"]).glob("*.nemo"))
         # The card's numbers are bfloat16; the T4 has no bfloat16, so it runs float16.
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-        stt = HaasSTT(model_id, haas_asr.load_model(nemo, dtype=dtype))
+        model = haas_asr.load_model(nemo, dtype=dtype)
+        # NeMo's CUDA-graph decoder replays into GPU memory it does not own: once another model
+        # frees memory (torch.cuda.empty_cache), the next transcription is an illegal memory access.
+        decoding = copy.deepcopy(model.cfg.decoding)
+        with open_dict(decoding):
+            decoding.greedy.use_cuda_graph_decoder = False
+        model.change_decoding_strategy(decoding, verbose=False)
+        stt = HaasSTT(model_id, model)
     else:
         from faster_whisper import WhisperModel
 
