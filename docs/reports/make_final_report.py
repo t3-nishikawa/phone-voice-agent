@@ -20,6 +20,7 @@ from diagrams import (
     fig_bridge_pipeline,
     fig_browser_pipeline,
     fig_colab_lifecycle,
+    fig_ecs_vpc_origin,
     fig_latency_breakdown,
     fig_relay_internals,
     fig_seq_call_setup,
@@ -114,7 +115,7 @@ __FONT_CSS__
     vertical-align: bottom;
   }
   @top-right {
-    content: "PVA-TR-2026-1129-R4";
+    content: "PVA-TR-2026-1129-R5";
     font-family: "TeXLatin", serif;
     font-size: 7.5pt;
     color: #334155;
@@ -555,14 +556,14 @@ __CSS__
 <div class="title-block">
   <div class="title-meta-top">
     <span>TECHNICAL REPORT / 技術構築・性能評価報告書</span>
-    <span>文書番号: PVA-TR-2026-1129-R4</span>
-    <span>作成日: 2026年11月29日</span>
+    <span>文書番号: PVA-TR-2026-1129-R5</span>
+    <span>作成日: 2026年11月29日 (12月4日 追補)</span>
   </div>
   <div class="doc-title">電話音声エージェント基盤 設計・構築および性能評価報告書</div>
   <div class="doc-subtitle">AWS 単一 WebSocket 中継 (CloudFront + relay) と Google Colab T4 完結型 LiveKit カスケード音声基盤の<br>アーキテクチャ設計・評価指標体系および最終検証結果</div>
   <div class="doc-authors">
-    対象リポジトリ: <code>github.com/t3-nishikawa/phone-voice-agent</code> (private, <code>main</code> ブランチ, 基準コミット <code>b06fe07</code>)<br>
-    対象範囲: ローカル事前検証 (モック E2E・RTX 3060 モデル選定) ／ 最終本番構成 (AWS relay 単一 + Colab 完結 + ブラウザ通話)
+    対象リポジトリ: <code>github.com/t3-nishikawa/phone-voice-agent</code> (private, <code>main</code> ブランチ)<br>
+    対象範囲: ローカル事前検証 ／ 最終本番構成 (EC2 + Colab 完結 + ブラウザ通話) ／ 追加検証 (ECS Fargate + VPC Origin)
   </div>
 </div>
 
@@ -607,6 +608,10 @@ __CSS__
     <div class="toc-sub">7.4 指標別総合評価スコアカード</div>
     <div class="toc-sec">8. 検証過程で判明した技術課題と根本対処</div>
     <div class="toc-sec">9. 運用コスト・現状および残存課題</div>
+    <div class="toc-sec">10. 追加検証：AWS 中継の ECS + VPC Origin 評価</div>
+    <div class="toc-sub">10.1 検証構成・IAM 要件およびコスト比較</div>
+    <div class="toc-sub">10.2 実測性能比較 (Internal NLB vs. Internal ALB)</div>
+    <div class="toc-sub">10.3 当初 EC2 構成とのコスト外メリデメ総合評価</div>
     <div class="toc-sec">付録 A. ファイル構成および運用コマンドリファレンス</div>
   </div>
 </div>
@@ -1917,11 +1922,286 @@ __CSS__
   <li><b>応答品質と遅延のさらなる改善余地:</b> 最終構成の 2.659 秒のうち最大要因は VAD 無音待ち (0.783 s) と STT (0.722 s)、次いで TTS 先頭無音約 0.26 秒を含む下り伝送 (0.470 s) である。TTS 先頭無音のトリミング、VAD 閾値調整、および Whisper 無音ハルシネーションや <code>gemma3:4b</code> の事実創作を抑えるプロンプト・入力ガードが次の改善候補である。</li>
 </ol>
 
+<!-- ============================ SECTION 10 ============================ -->
+<h1><span class="secno">10.</span>追加検証：AWS 中継の ECS Fargate + CloudFront VPC Origin 移行評価</h1>
+<p>
+  当初の最終構成（第 2 章）では AWS 側の中継に単一 EC2 (<code>t4g.micro</code>) を採用したが、EC2 ではなくマネージドコンテナ基盤である <b>Amazon ECS (Fargate)</b> で代替できないかという追加検討を受け、2026 年 12 月 4 日に東京リージョンで実機検証を実施した (詳細記録: <code>docs/ecs-verification.md</code>)。Amazon CloudFront の <b>VPC Origin</b> (2026 年 5 月より WebSocket 公式対応) が指定できるバックエンドは NLB・ALB・EC2 の 3 種に限られるため、ECS 利用時は前段に内部 LB の配置が必須となる。本検証では既存の本番環境 (<code>infra/terraform/</code> および <code>d1pm0nebqi671x.cloudfront.net</code>) に一切触れず、独立した検証用 Terraform (<code>infra/terraform-ecs-verify/</code>, 36 リソース) で <b>Internal NLB (1 AZ)</b> と <b>Internal ALB (2 AZ)</b> の両構成を同一条件で構築・計測し、完了後に両スタックとも完全に <code>destroy</code> した (残存リソース 0 件・本番無傷を確認済み)。
+</p>
+
+<h2><span class="secno">10.1</span>検証構成・IAM 要件およびコスト比較</h2>
+<p>
+  検証構成のトポロジを図 10 に示す。コストとセキュリティを両立させるため、内部 LB をプライベートサブネットへ配置して CloudFront VPC Origin 経由の閉域トラフィックのみを受信しつつ、Fargate タスク (ARM64, 0.25 vCPU / 512 MiB) はパブリックサブネット (<code>assign_public_ip = true</code>) へ配置して NAT Gateway (月 $45 超) および VPC Endpoint 4 種 (月 $41) を完全に不要化した。タスクのセキュリティグループは LB SG からの TCP 8080 のみ許可するため、パブリック IP 経由の直接アクセスは遮断される。また <code>relay</code> の <code>BridgePool</code> は単一プロセスのインメモリ状態であるため、<code>desired_count = 1</code>・<code>deployment_minimum_healthy_percent = 0</code>・<code>deployment_maximum_percent = 100</code> を必須とした。
+</p>
+
+<figure>
+  <div class="fig-frame">
+    {fig_ecs_vpc_origin()}
+  </div>
+  <figcaption><b>図 10:</b> 追加検証した CloudFront VPC Origin + Internal NLB / ALB + ECS Fargate ARM64 構成。LB は <code>CloudFront-VPCOrigins-Service-SG</code> からの TCP 80 のみ許可し、Fargate タスクは LB SG からの TCP 8080 のみ許可することで NAT・VPC Endpoint ゼロと公開 IP 直接到達遮断を両立する。</figcaption>
+</figure>
+
+<ul>
+  <li><b>実装上の技術要件:</b> CloudFront VPC Origin は初回作成時に VPC 内に <code>CloudFront-VPCOrigins-Service-SG</code> を自動生成するため、LB SG のインバウンドは同 SG を data source 経由で参照する。NLB の IP ターゲットグループは <code>preserve_client_ip = "false"</code>・<code>connection_termination = true</code>・<code>deregistration_delay = 10</code> を明示し、ALB は <code>idle_timeout = 300</code> とした。AZ は VPC Origin 非対応の <code>apne1-az3</code> を避け、NLB は 1 AZ (<code>apne1-az4</code>)、ALB は 2 AZ (<code>apne1-az4</code>, <code>apne1-az1</code>) を用いた。</li>
+  <li><b>IAM 権限要件 (管理者による反映済み):</b> ECS 適用には (1) <code>pva-operator</code> 許可セットの <code>iam:PassRole</code> 条件に <code>ecs-tasks.amazonaws.com</code> を追加すること、(2) 権限境界 <code>pva-boundary</code> (v2) に ECR pull (<code>ecr:GetAuthorizationToken</code>, <code>BatchCheckLayerAvailability</code>, <code>GetDownloadUrlForLayer</code>, <code>BatchGetImage</code>) および CloudWatch Logs (<code>logs:CreateLogStream</code>, <code>logs:PutLogEvents</code>) を追加することが必須であった。</li>
+</ul>
+
+<div class="table-wrap">
+  <div class="tbl-cap"><b>表 18:</b> AWS 中継構成のコスト比較 (東京リージョン, AWS Price List 2026-11-25〜12-03 版, 月 730 時間)</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:34%;">構成</th>
+        <th class="num" style="width:13%;">1 時間単価</th>
+        <th class="num" style="width:16%;">24h 稼働月額</th>
+        <th class="num" style="width:18%;">停止① (LB 残置<br><code>desired=0</code>)</th>
+        <th class="num" style="width:19%;">停止② (LB・VPC<br>Origin も削除)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="highlight">
+        <td><b>ECS Fargate ARM64 + Internal NLB (ECS 推奨)</b></td>
+        <td class="num"><b>$0.0416</b></td>
+        <td class="num"><b>$30.5</b></td>
+        <td class="num">$17.7</td>
+        <td class="num"><b>約 $0.05</b></td>
+      </tr>
+      <tr>
+        <td>ECS Fargate ARM64 + Internal ALB</td>
+        <td class="num">$0.0416</td>
+        <td class="num">$30.5</td>
+        <td class="num">$17.7</td>
+        <td class="num">約 $0.05</td>
+      </tr>
+      <tr>
+        <td>ECS Fargate Spot ARM64 + LB (概算・非推奨)</td>
+        <td class="num">$0.0330</td>
+        <td class="num">$24.3</td>
+        <td class="num">$17.7</td>
+        <td class="num">約 $0.05</td>
+      </tr>
+      <tr>
+        <td><b>当初 EC2 <code>t4g.micro</code> (LB なし・現行)</b></td>
+        <td class="num"><b>$0.0158</b></td>
+        <td class="num"><b>$12.49</b></td>
+        <td class="num"><b>$0.96</b> (EBS)</td>
+        <td class="num">—</td>
+      </tr>
+      <tr>
+        <td>ECS on EC2 <code>t4g.micro</code> + Internal LB</td>
+        <td class="num">$0.0401</td>
+        <td class="num">$32.3</td>
+        <td class="num">$20.6</td>
+        <td class="num">$2.88 (EBS 30 GB)</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="tbl-note">注: ECS Fargate ARM64 (0.25 vCPU / 0.5 GB) の内訳は Fargate 月 $9.00 + LB 時間課金 月 $17.74 + タスク公開 IPv4 月 $3.65 (LCU/NLCU は実用負荷で月 $0.1 未満)。停止②運用時の EC2 との損益分岐点は <code>(0.96 - 0.05) / (0.0416 - 0.0158) ≒ 月 35 時間</code> (停止時 $0.05 を無視すると約 37 時間)。Fargate Spot は中断時に通話と待機 <code>bridge</code> を全喪失するため月 $6 節約の割に合わず非推奨。</div>
+</div>
+
+<h3>ECS タスクをプライベートサブネットへ配置する場合の経路・コスト比較</h3>
+<p>
+  技術的には ECS Fargate タスク自体もプライベートサブネットへ配置可能であり、ワークロードへのパブリック IP 非付与を徹底できる。ただし起動・稼働時に <b>ECR</b> (<code>ecr.api</code>, <code>ecr.dkr</code>, S3)・<b>SSM</b> (<code>ssm</code>)・<b>CloudWatch Logs</b> (<code>logs</code>) への外向き HTTPS 通信が必須となるため、パブリックサブネット + SG 閉鎖案に比べて追加経路コストが発生する (表 19)。コンプライアンス上タスクへのパブリック IP 付与が禁止される場合は <b>VPC Endpoint 4 種 + S3 Gateway EP (無料)</b> が王道となる (間欠稼働で停止時に EP も LB・VPC Origin と共に削除すれば停止中約 $0.05/月・稼働単価 $0.0926/h)。
+</p>
+
+<div class="table-wrap">
+  <div class="tbl-cap"><b>表 19:</b> ECS タスク配置 (パブリック vs. プライベートサブネット) と外向き経路別コスト比較 (東京, 月 730 時間)</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:35%;">タスク配置と外向き経路</th>
+        <th class="num" style="width:20%;">純増コスト / 月</th>
+        <th class="num" style="width:14%;">24h 合計/月</th>
+        <th style="width:31%;">特徴・トレードオフ</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="highlight">
+        <td><b>パブリックサブネット + 公開 IP (本検証構成)</b></td>
+        <td class="num">基準 (IPv4 $3.65 込)</td>
+        <td class="num"><b>$30.5</b></td>
+        <td>最安。タスク SG は LB:8080 のみ許可のため外部直接到達は不可 (実測確認済)。</td>
+      </tr>
+      <tr>
+        <td>プライベートサブネット + VPC Endpoint 4 種<br>(<code>ecr.api</code>, <code>ecr.dkr</code>, <code>ssm</code>, <code>logs</code> ×1 AZ + S3 無料)</td>
+        <td class="num">+$37.23<br>(EP $40.88 − IPv4 $3.65)</td>
+        <td class="num">$67.7</td>
+        <td>完全閉域 (非インターネット経由)。ただし EP 固定費だけで Fargate+LB 合計を上回る。</td>
+      </tr>
+      <tr>
+        <td>プライベートサブネット + NAT Gateway (1 AZ)</td>
+        <td class="num">+$41.61+<br>(NAT $45.26 + 転送 − IPv4)</td>
+        <td class="num">$72.1+</td>
+        <td>構成は単純だが最も高価。</td>
+      </tr>
+      <tr>
+        <td>プライベートサブネット + NAT インスタンス<br>(<code>fck-nat t4g.nano</code>)</td>
+        <td class="num">+$4.09<br>(EC2+IPv4+EBS $7.74 − IPv4)</td>
+        <td class="num">$34.6</td>
+        <td>安価だが、EC2 保守を無くすための ECS 移行なのに NAT 用 EC2 が復活し本末転倒。</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2><span class="secno">10.2</span>実測性能比較 (Internal NLB 1 AZ vs. Internal ALB 2 AZ)</h2>
+<p>
+  同一の <code>relay</code> ARM64 イメージ (manifest <code>sha256:f587d836…</code>) に対し、ベンチマークスクリプト (<code>tools/ecs_verify_bench.py</code>)、直接アクセス遮断試験、ローカル <code>compose.local.yml</code> (LiveKit + agent + mock models + bridge) を検証 CloudFront へ接続した電話 E2E (5 通話) およびブラウザ E2E、ならびに <code>aws ecs stop-task</code> からの障害復旧時間を実測した (表 20)。両構成とも全検証項目に合格した。
+</p>
+
+<div class="table-wrap">
+  <div class="tbl-cap"><b>表 20:</b> ECS Fargate + CloudFront VPC Origin 実測性能比較 (NLB 1 AZ vs. ALB 2 AZ)</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:38%;">計測項目</th>
+        <th style="width:31%;">Internal NLB (1 AZ, TCP:80)</th>
+        <th style="width:31%;">Internal ALB (2 AZ, HTTP:80)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>GET /healthz</code> TTFB (N=30, p50 / p95 / p99)</td>
+        <td class="mono">10.47 / 52.83 / 56.60 ms</td>
+        <td class="mono">10.99 / 26.43 / 45.78 ms</td>
+      </tr>
+      <tr>
+        <td><code>POST /twiml</code> 正常署名 TTFB (N=30, HTTP 200)</td>
+        <td class="mono">13.58 / 19.16 / 19.68 ms</td>
+        <td class="mono">10.98 / 17.48 / 18.02 ms</td>
+      </tr>
+      <tr>
+        <td><code>POST /twiml</code> 誤署名 TTFB (N=30, HTTP 403)</td>
+        <td class="mono">10.25 / 18.57 / 19.64 ms</td>
+        <td class="mono">10.00 / 14.76 / 15.59 ms</td>
+      </tr>
+      <tr class="highlight">
+        <td><b>WebSocket エコー RTT (N=50, p50 / p95 / p99)</b></td>
+        <td class="mono"><b>15.96 / 16.62 / 16.93 ms</b></td>
+        <td class="mono"><b>15.09 / 16.19 / 17.58 ms</b></td>
+      </tr>
+      <tr class="highlight">
+        <td><b>20 ms フレーム到着間隔ジッタ (N=249) / 欠落 / 40 ms 超</b></td>
+        <td class="mono"><b>0.27 / 1.24 / 3.69 ms</b> · 欠落 0 · 0 回</td>
+        <td class="mono"><b>0.39 / 2.23 / 3.78 ms</b> · 欠落 0 · 0 回</td>
+      </tr>
+      <tr>
+        <td>アイドル WS 維持 (20 s heartbeat) / <code>/bridge</code> 誤トークン</td>
+        <td><b>65.02 s</b> (PONG 4 回) / HTTP 403</td>
+        <td><b>65.01 s</b> (PONG 4 回) / HTTP 403</td>
+      </tr>
+      <tr>
+        <td>Fargate 公開 IP <code>:8080</code> 直接 <code>curl</code></td>
+        <td>タイムアウト (5.033 s, exit 28)</td>
+        <td>タイムアウト (5.001 s, exit 28)</td>
+      </tr>
+      <tr class="highlight">
+        <td><b>電話 E2E (5 通話, ローカル mock + bridge)</b></td>
+        <td><b>5/5 合格</b> · 応答 <b>0.907 s</b> (0.892–0.917)<br>割り込み <code>clear</code> <b>0.838 s</b> (0.826–0.860)</td>
+        <td><b>5/5 合格</b> · 応答 <b>0.924 s</b> (0.897–0.950)<br>割り込み <code>clear</code> <b>0.854 s</b> (0.833–0.859)</td>
+      </tr>
+      <tr>
+        <td>ブラウザ E2E (正常系 / <code>wrong-key</code>)</td>
+        <td>合格 (ペース 100.1%) / 0.4 s 拒否 (bridge 非消費)</td>
+        <td>合格 (ペース 100.1%) / 0.5 s 拒否 (bridge 非消費)</td>
+      </tr>
+      <tr>
+        <td>障害復旧 (<code>StopTask</code> → <code>idle_bridges == 2</code>)</td>
+        <td><b>199.703 s</b> (旧タスク停止 144.5 s + 起動 30 s)</td>
+        <td><b>100.828 s</b> (旧タスク停止 59.6 s + 起動 28 s)</td>
+      </tr>
+      <tr>
+        <td>CloudFront VPC Origin 作成時間 (参考)</td>
+        <td>10 分 14 秒</td>
+        <td>8 分 9 秒</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="tbl-note">注: ブラウザ E2E のフレーム送出ペースは、WSL 環境の壁時計逆行 (1.698 s) による誤判定を避けるため単調時計計測版で両構成を統一測定した。NLB と ALB の性能差 (数 ms〜17 ms) は各 1 回・N=30〜50 測定の揺らぎの範囲内である。障害復旧の差は新タスク起動時間 (30 s vs 28 s) ではなく旧タスク停止完了待ち (144.5 s vs 59.6 s) に起因し、原因は未確定。</div>
+</div>
+
+<h2><span class="secno">10.3</span>当初 EC2 構成に対するコスト以外のメリット・デメリット総合評価</h2>
+<p>
+  実測データに基づき、当初の EC2 <code>t4g.micro</code> 構成に対する ECS Fargate + CloudFront VPC Origin 構成の<b>コスト以外のメリット・デメリット</b> (特に音声応答遅延・リアルタイム性・運用性・障害耐性) を表 21 に整理する。
+</p>
+
+<div class="table-wrap-flow">
+  <div class="tbl-cap"><b>表 21:</b> 当初 EC2 構成に対する ECS Fargate + VPC Origin 構成のコスト外トレードオフ比較</div>
+  <table class="booktabs dense">
+    <thead>
+      <tr>
+        <th style="width:17%;">評価軸</th>
+        <th style="width:39%;">ECS + VPC Origin 側のメリット</th>
+        <th style="width:44%;">ECS + VPC Origin 側のデメリット / 注意点 (当初 EC2 が優位な点)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="highlight">
+        <td><b>音声応答の遅延・<br>リアルタイム性</b></td>
+        <td>
+          CloudFront VPC Origin + 内部 LB 経由の WS 往復 RTT は <b>15.1–16.0 ms</b> (p95 16.2–16.6 ms)、20 ms フレーム到着ジッタは <b>0.27–0.39 ms</b> (欠落 0・40 ms 超 0)。ローカルモック基準 (0.848 s) に対する電話 E2E 応答増分は <b>+59 ms (NLB) / +76 ms (ALB)</b>、割り込み <code>clear</code> 増分は <b>+8〜24 ms</b> に留まる。Colab 実モデル総応答 (2.659 s) 比で <b>約 0.6%</b> であり、<b>体感できる音声遅延悪化や音途切れは生じない</b>。
+        </td>
+        <td>
+          LB 1 ホップ増える構造上の最小往復増 (1 ms 未満〜数 ms) は原理的に残る。なお今回の実測はローカルモック基準および過去 EC2 実モデル記録との比較であり、EC2 と ECS を同一時間帯に並走させた直接比較は未実施である。
+        </td>
+      </tr>
+      <tr>
+        <td><b>OS 保守・<br>デプロイ運用</b></td>
+        <td>
+          <span class="ok-hi">OS パッチ・AL2023 AMI 更新・Docker ホスト保守が完全に不要。</span><code>bootstrap.sh</code>・<code>remote-deploy.sh</code>・S3 リリース tarball・SSM Run Command を廃止し、ECR へのイミュータブルなコンテナイメージ push + ECS サービス更新へ統一できる。
+        </td>
+        <td>
+          手元が x86_64 環境のため ARM64 イメージの <code>docker buildx</code> (QEMU) ビルドと ECR push 工程が増える。また ECS <code>secrets</code> は参照先 SSM パラメーターが 1 つでも欠けると起動失敗するため、<code>TWILIO_AUTH_TOKEN</code> 未設定時の空値管理を厳格化する必要がある。
+        </td>
+      </tr>
+      <tr>
+        <td><b>ネットワーク閉域性・<br>セキュリティ境界</b></td>
+        <td>
+          <span class="ok-hi">オリジン経路を VPC Origin で完全閉域化。</span>内部 LB にパブリック IP が存在せず、<code>CloudFront-VPCOrigins-Service-SG</code> からのみ受信する。タスク公開 IP <code>:8080</code> への直接接続遮断を実機確認済みで、EC2 停止時に必要だった「旧 IP 再利用回避の S3 退避」も不要になる。
+        </td>
+        <td>
+          IAM 権限の範囲が広がる。管理者が <code>pva-operator</code> の <code>iam:PassRole</code> を <code>ecs-tasks.amazonaws.com</code> へ拡張し、<code>pva-boundary</code> (v2) へ ECR pull と CloudWatch Logs 権限を追加する前提が要る。
+        </td>
+      </tr>
+      <tr>
+        <td><b>起動・停止の<br>所要時間 (敏捷性)</b></td>
+        <td>
+          LB を残置したまま <code>desired_count</code> だけ 0↔1 切替する場合は 1〜2 分程度で復帰できる (ただし停止中も LB 費用 $17.7/月が発生)。
+        </td>
+        <td>
+          <span class="err-hi">停止時に LB と VPC Origin を削除する低コスト運用では、起動のたびに +10〜15 分</span> (VPC Origin 作成 8〜10 分 + CloudFront 配信反映 3 分強) の待ち時間が増える。停止時も配信更新完了 (<code>wait_for_deployment=true</code>) と CloudFront 管理 ENI の解放待ちが必要で、数分で起動・即停止できる EC2 に大きく劣る。
+        </td>
+      </tr>
+      <tr>
+        <td><b>障害復旧と<br>更新時の瞬断</b></td>
+        <td>
+          <span class="ok-hi">コンテナや基盤異常時の自己修復が自動化される。</span>ECS が自動で代替タスクを起動し、LB ヘルスチェック (<code>/healthz</code>) 通過後にトラフィックを戻す。
+        </td>
+        <td>
+          <span class="err-hi">インメモリ <code>BridgePool</code> による単一タスク制約 (<code>min 0% / max 100%</code>) のため、無停止ローリング更新ができない。</span>更新・障害のたびに旧タスク停止完了後に新タスクが起動し、実測で <b>100.8 s (ALB)〜199.7 s (NLB)</b> の通話不能区間が発生する (EC2 の <code>compose up -d</code> 切替は数秒〜十数秒)。
+        </td>
+      </tr>
+      <tr>
+        <td><b>構成の単純さと<br>デバッグ容易性</b></td>
+        <td>
+          CloudWatch Logs (<code>awslogs</code>) へログが標準集約され、ALB 選択時は L7 アクセスログや 5xx・ターゲット単位メトリクスを標準取得できる。
+        </td>
+        <td>
+          Terraform 管理リソースが <b>24 → 36 リソース</b> へ増加 (ALB 時は 2 AZ サブネットも必須)。また EC2 のように SSM Session Manager でホストへ直接入って即時調査ができず、障害調査は CloudWatch Logs 中心となる (対話調査には ECS Exec 設定が別途必要)。
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="remark">
+  <b>総合判断（当初 EC2 vs. ECS Fargate + VPC Origin）:</b> 音声応答の遅延・ジッタ・割り込み応答性において ECS + VPC Origin 構成は実用上まったく問題なく、NLB と ALB の性能差も誤差範囲であった。したがって選定基準は<b>稼働パターンと運用優先度</b>に帰着する。(1) <b>24 時間常時稼働</b>、または検証時に数分で素早く起動・停止したい場合は、月額 2.4 倍安価 ($12.49 vs $30.5) かつ構成が単純 (24 リソース) な<b>当初 EC2 構成</b>が優れる。(2) <b>月 35 時間未満の間欠稼働</b>で、OS 保守の排除・イミュータブルコンテナデプロイ・閉域オリジン化を重視する場合は、<b>ECS Fargate ARM64 + Internal NLB (1 AZ) + CloudFront VPC Origin</b> が最も適している (ただし起動 +10〜15 分と更新時 2〜3 分の瞬断を許容する前提)。
+</div>
+
 <!-- ============================ APPENDIX A ============================ -->
 <h1><span class="secno">付録 A.</span>ファイル構成および運用コマンドリファレンス</h1>
 
 <div class="table-wrap">
-  <div class="tbl-cap"><b>表 18:</b> 最終リポジトリの主要ディレクトリおよびファイル構成</div>
+  <div class="tbl-cap"><b>表 22:</b> 最終リポジトリの主要ディレクトリおよびファイル構成</div>
   <table class="booktabs">
     <thead>
       <tr>
@@ -1947,16 +2227,16 @@ __CSS__
         <td>OpenAI 互換モデルゲートウェイ (<code>app.py</code>, <code>engines.py</code>, <code>start.py</code>, <code>install_ollama.sh</code>) および Colab オールインワン起動・停止・E2E 自動化 (<code>ops.py</code>, <code>lifecycle.py</code>, <code>remote_serve.py</code>)。</td>
       </tr>
       <tr>
-        <td class="mono">infra/terraform/, infra/ops/, infra/iam/</td>
-        <td>AWS 24 リソース Terraform 定義 (<code>network.tf</code>, <code>compute.tf</code>, <code>edge.tf</code>, <code>artifacts.tf</code>, <code>moved.tf</code>, <code>bootstrap.sh</code>)、冪等スクリプト (<code>stack.sh</code>, <code>remote-deploy.sh</code>, <code>terraform.sh</code>)、権限境界 (<code>pva-boundary.json</code>)。</td>
+        <td class="mono">infra/terraform/, infra/terraform-ecs-verify/, infra/ops/, infra/iam/</td>
+        <td>本番 AWS 24 リソース定義 (<code>network.tf</code>, <code>compute.tf</code>, <code>edge.tf</code>, <code>artifacts.tf</code>, <code>moved.tf</code>, <code>bootstrap.sh</code>)、ECS 移行検証用独立スタック (<code>lb_type=nlb|alb</code>, 36 リソース)、冪等スクリプト (<code>stack.sh</code>, <code>remote-deploy.sh</code>, <code>terraform.sh</code>)、権限境界 (<code>pva-boundary.json</code>)。</td>
       </tr>
       <tr>
         <td class="mono">tools/, tools/browser_e2e/</td>
-        <td>偽 Twilio クライアント・電話 E2E (<code>e2e.py</code>)、モックモデル (<code>mock_models/</code>)、Playwright ブラウザ E2E (<code>browser_e2e/e2e.py</code>)、発話標本取得・VAD 確認スクリプト。</td>
+        <td>偽 Twilio クライアント・電話 E2E (<code>e2e.py</code>)、ECS ベンチマーク (<code>ecs_verify_bench.py</code>)、モックモデル (<code>mock_models/</code>)、Playwright ブラウザ E2E (<code>browser_e2e/e2e.py</code>)、発話標本取得・VAD 確認スクリプト。</td>
       </tr>
       <tr>
-        <td class="mono">docs/milestone-1〜4.md, docs/reports/</td>
-        <td>各マイルストーン設計・実験・検証記録、および本報告書生成スクリプト (<code>make_final_report.py</code>, <code>diagrams.py</code>)。</td>
+        <td class="mono">docs/milestone-1〜4.md, docs/ecs-verification.md, docs/reports/</td>
+        <td>各マイルストーン設計・実験・検証記録、ECS+VPC Origin 追加検証レポート、および本報告書生成スクリプト (<code>make_final_report.py</code>, <code>diagrams.py</code>)。</td>
       </tr>
     </tbody>
   </table>
@@ -2005,6 +2285,7 @@ tools/browser_e2e/.venv/bin/python docs/reports/make_final_report.py \\
         "{fig_seq_turn_bargein()}": fig_seq_turn_bargein(),
         "{fig_colab_lifecycle()}": fig_colab_lifecycle(),
         "{fig_latency_breakdown()}": fig_latency_breakdown(),
+        "{fig_ecs_vpc_origin()}": fig_ecs_vpc_origin(),
     }
     for token, value in replacements.items():
         html = html.replace(token, value)

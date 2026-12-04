@@ -921,3 +921,91 @@ def fig_latency_breakdown() -> str:
   {"".join(legend)}
 </svg>
 """
+
+
+def fig_ecs_vpc_origin() -> str:
+    """図10: 追加検証した CloudFront VPC Origin + 内部 NLB/ALB + ECS Fargate ARM64 構成."""
+    return f"""
+<svg viewBox="0 0 760 236" width="100%" xmlns="http://www.w3.org/2000/svg" class="tikz">
+  {SVG_DEFS}
+  <!-- Left: Callers / Colab bridge -->
+  <rect x="8" y="48" width="114" height="78" rx="2" fill="#ffffff" stroke="#1e293b" stroke-width="1.1"/>
+  <text x="65" y="67" text-anchor="middle" class="svg-b">Twilio / ブラウザ</text>
+  <text x="65" y="81" text-anchor="middle" class="svg-b-navy">+ Colab bridge</text>
+  <text x="65" y="96" text-anchor="middle" class="svg-m">/twiml /twilio</text>
+  <text x="65" y="109" text-anchor="middle" class="svg-m">/browser/* /bridge</text>
+
+  <!-- CloudFront -->
+  <rect x="148" y="48" width="128" height="78" rx="2" fill="#f8fafc" stroke="#1a365d" stroke-width="1.3"/>
+  <text x="212" y="66" text-anchor="middle" class="svg-b-navy">Amazon CloudFront</text>
+  <text x="212" y="80" text-anchor="middle" class="svg-s">TLS 終端 · CachingDisabled</text>
+  <text x="212" y="93" text-anchor="middle" class="svg-s">X-Origin-Secret 付与</text>
+  <text x="212" y="106" text-anchor="middle" class="svg-s">WebSocket 透過対応</text>
+  <text x="212" y="118" text-anchor="middle" class="svg-m">(2026/05〜 VPC Origin)</text>
+
+  <line x1="122" y1="87" x2="146" y2="87" stroke="#1e293b" stroke-width="1.1" marker-end="url(#arr)" marker-start="url(#arr)"/>
+  <text x="134" y="79" text-anchor="middle" class="svg-s">WSS</text>
+
+  <!-- Verification VPC -->
+  <rect x="302" y="8" width="450" height="220" rx="3" fill="#fcfcfd" stroke="#334155" stroke-width="1.2"/>
+  <text x="312" y="24" class="svg-b">検証 VPC (10.41.0.0/16 · NAT / Endpoint なし · 36 リソース)</text>
+
+  <!-- IGW badge -->
+  <rect x="648" y="11" width="96" height="17" rx="2" fill="#ffffff" stroke="#1a365d" stroke-width="0.9"/>
+  <text x="696" y="22.5" text-anchor="middle" class="svg-m-navy">IGW (外向き 443)</text>
+
+  <!-- VPC Origin ENI box -->
+  <rect x="310" y="48" width="102" height="78" rx="2" fill="#f8fafc" stroke="#1a365d" stroke-width="1.1" stroke-dasharray="4,2"/>
+  <text x="361" y="66" text-anchor="middle" class="svg-b-navy">VPC Origin ENI</text>
+  <text x="361" y="80" text-anchor="middle" class="svg-s">CloudFront 管理</text>
+  <text x="361" y="93" text-anchor="middle" class="svg-m">VPCOrigins-</text>
+  <text x="361" y="104" text-anchor="middle" class="svg-m">Service-SG</text>
+  <text x="361" y="118" text-anchor="middle" class="svg-s">閉域 HTTP :80</text>
+
+  <line x1="276" y1="87" x2="308" y2="87" stroke="#1a365d" stroke-width="1.2" marker-end="url(#arr-navy)" marker-start="url(#arr-navy)"/>
+  <text x="292" y="78" text-anchor="middle" class="svg-s-navy">閉域</text>
+
+  <!-- Private Subnet + Internal LB -->
+  <rect x="444" y="34" width="128" height="108" rx="2" fill="#f1f5f9" stroke="#475569" stroke-width="0.9" stroke-dasharray="4,2"/>
+  <text x="508" y="46" text-anchor="middle" class="svg-s">プライベートサブネット</text>
+  <rect x="451" y="52" width="114" height="82" rx="2" fill="#ffffff" stroke="#1a365d" stroke-width="1.15"/>
+  <text x="508" y="67" text-anchor="middle" class="svg-b-navy">Internal NLB / ALB</text>
+  <text x="508" y="80" text-anchor="middle" class="svg-s">NLB: 1 AZ · TCP:80</text>
+  <text x="508" y="92" text-anchor="middle" class="svg-s">ALB: 2 AZ · HTTP:80</text>
+  <text x="508" y="105" text-anchor="middle" class="svg-m">preserve_client_ip</text>
+  <text x="508" y="115" text-anchor="middle" class="svg-m">=false (NLB)</text>
+  <text x="508" y="128" text-anchor="middle" class="svg-s">HC: HTTP /healthz</text>
+
+  <line x1="412" y1="87" x2="449" y2="87" stroke="#1a365d" stroke-width="1.1" marker-end="url(#arr-navy)" marker-start="url(#arr-navy)"/>
+  {_pill(428, 76, 22, 11, ":80", "svg-m", "#fcfcfd")}
+
+  <!-- Public Subnet + ECS Fargate -->
+  <rect x="606" y="34" width="138" height="108" rx="2" fill="#f4f7f5" stroke="#475569" stroke-width="0.9" stroke-dasharray="4,2"/>
+  <text x="675" y="46" text-anchor="middle" class="svg-s">パブリックサブネット</text>
+  <rect x="613" y="52" width="124" height="82" rx="2" fill="#ffffff" stroke="#1a365d" stroke-width="1.2"/>
+  <text x="675" y="67" text-anchor="middle" class="svg-b-navy">ECS Fargate ARM64</text>
+  <text x="675" y="80" text-anchor="middle" class="svg-m">0.25 vCPU / 512 MiB</text>
+  <text x="675" y="92" text-anchor="middle" class="svg-s">desired=1 (min0/max100)</text>
+  <text x="675" y="105" text-anchor="middle" class="svg-s">SG: LB のみ :8080 許可</text>
+  <text x="675" y="117" text-anchor="middle" class="svg-s-red">公開 IP:8080 直接遮断</text>
+  <text x="675" y="129" text-anchor="middle" class="svg-m">assign_public_ip=true</text>
+
+  <line x1="565" y1="87" x2="611" y2="87" stroke="#1a365d" stroke-width="1.1" marker-end="url(#arr-navy)" marker-start="url(#arr-navy)"/>
+  {_pill(589, 76, 30, 11, ":8080", "svg-m", "#fcfcfd")}
+
+  <!-- Bottom Right: ECR / SSM / CloudWatch Logs via IGW -->
+  <rect x="606" y="166" width="138" height="52" rx="2" fill="#ffffff" stroke="#64748b" stroke-width="0.9"/>
+  <text x="675" y="181" text-anchor="middle" class="svg-b">ECR / SSM / Logs</text>
+  <text x="675" y="195" text-anchor="middle" class="svg-s">IGW 経由 443/53 取得</text>
+  <text x="675" y="209" text-anchor="middle" class="svg-m">pva-boundary v2</text>
+
+  <line x1="675" y1="134" x2="675" y2="164" stroke="#64748b" stroke-width="1.0" stroke-dasharray="3,2" marker-end="url(#arr-muted)"/>
+  <text x="712" y="154" text-anchor="middle" class="svg-s">TCP 443 / DNS</text>
+
+  <!-- Bottom Left: Security & single-task constraints note -->
+  <rect x="310" y="166" width="276" height="52" rx="2" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.8"/>
+  <text x="320" y="180" class="svg-b">セキュリティ境界と単一タスク制約</text>
+  <text x="320" y="194" class="svg-s">• 公開 IP への直接 curl :8080 は SG で全遮断 (実測 5 s タイムアウト)</text>
+  <text x="320" y="208" class="svg-s">• BridgePool 制約により単一タスク固定 (置換時 101–200 s 瞬断)</text>
+</svg>
+"""
